@@ -77,11 +77,21 @@ def rotulo_valor(linha, padrao):
     return "", None
 
 
-def ler_asaas_imagem(documento):
+def valor_na_linha(palavras, y):
+    texto = " ".join(
+        palavra[2] for palavra in sorted(palavras) if abs(palavra[1] - y) < 3
+    )
+    encontrado = VALOR_ASAAS.search(texto)
+    return centavos(encontrado[1]) if encontrado else None
+
+
+def ler_asaas_imagem(documento, *, progresso=None):
     registros = []
     saldos = {}
     paginas_com_falha = set()
     for pagina in documento:
+        if progresso:
+            progresso(pagina.number + 1, len(documento))
         palavras = reconhecer(pagina, 3, posicoes=True)
         largura = pagina.rect.width
         datas = sorted(
@@ -97,16 +107,22 @@ def ler_asaas_imagem(documento):
 
         if not datas:
             continue
-        coluna = fitz.Rect(largura * 0.84, 0, largura, pagina.rect.height)
-        valores = reconhecer(pagina, 4, recorte=coluna, posicoes=True)
-        for indice, (y, data) in enumerate(datas):
-            linha_valor = " ".join(
-                texto for _, _, texto in sorted(
-                    palavra for palavra in valores if abs(palavra[1] - y) < 3
-                )
-            )
-            encontrado = VALOR_ASAAS.search(linha_valor)
-            if not encontrado:
+        inicio_coluna = largura * 0.84
+        palavras_valor = [palavra for palavra in palavras if palavra[0] >= inicio_coluna]
+        valores = [valor_na_linha(palavras_valor, y) for y, _ in datas]
+        if None in valores:
+            coluna = fitz.Rect(inicio_coluna, 0, largura, pagina.rect.height)
+            palavras_coluna = reconhecer(pagina, 4, recorte=coluna, posicoes=True)
+            # Usa a mesma coluna ampliada em toda a página quando o leitor
+            # principal perde algum valor, mantendo a conferência por saldo.
+            valores_coluna = [valor_na_linha(palavras_coluna, y) for y, _ in datas]
+            valores = [
+                ampliado if ampliado is not None else original
+                for ampliado, original in zip(valores_coluna, valores)
+            ]
+
+        for indice, ((y, data), valor) in enumerate(zip(datas, valores)):
+            if valor is None:
                 paginas_com_falha.add(pagina.number + 1)
                 continue
 
@@ -114,7 +130,7 @@ def ler_asaas_imagem(documento):
             fundo = min(y + 12, (datas[indice + 1][0] + y) / 2) if indice + 1 < len(datas) else y + 12
             descricao = " ".join(texto_por_linhas(
                 (x, centro, texto) for x, centro, texto in palavras
-                if largura * 0.18 < x < coluna.x0 and topo < centro <= fundo
+                if largura * 0.18 < x < inicio_coluna and topo < centro <= fundo
             ))
             if not descricao:
                 paginas_com_falha.add(pagina.number + 1)
@@ -124,7 +140,7 @@ def ler_asaas_imagem(documento):
                     r"^.*?recebida\s*-\s*", "Cobrança recebida - ", descricao, count=1,
                     flags=re.IGNORECASE,
                 )
-            registros.append((data, descricao or "Descrição ilegível", centavos(encontrado[1])))
+            registros.append((data, descricao or "Descrição ilegível", valor))
 
     if not registros:
         raise ValueError("Não encontrei lançamentos legíveis no PDF do Asaas.")
@@ -141,13 +157,15 @@ def ler_asaas_imagem(documento):
     return registros, avisos
 
 
-def ler_infinitepay_imagem(documento):
+def ler_infinitepay_imagem(documento, *, progresso=None):
     registros = []
     declarados = {}
     avisos = []
     dia = ""
     reconhecido = False
     for pagina in documento:
+        if progresso:
+            progresso(pagina.number + 1, len(documento))
         for linha in reconhecer(pagina, 3):
             linha = " ".join(linha.split()).replace("−", "-")
             if "infinitepay" in normalizado(linha) or "cloudwalk" in normalizado(linha):

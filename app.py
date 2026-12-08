@@ -96,7 +96,7 @@ if not st.session_state.autenticado:
         if logo_login.exists():
             st.image(str(logo_login), width=315)
         st.markdown("""
-        <div style="padding-top:1rem">
+        <div id="extrator-ocr-progresso" style="padding-top:1rem">
           <div style="font-size:.81rem;letter-spacing:.1em;color:#177A45;font-weight:800">
             GESTÃO FINANCEIRA
           </div>
@@ -1220,7 +1220,18 @@ def ler_ocr_na_sessao(documento, arquivo, leitor):
     chave = (leitor.__name__, hashlib.sha256(arquivo.getvalue()).hexdigest())
     cache = st.session_state.setdefault("extratos_ocr", {})
     if chave not in cache:
-        resultado = leitor(documento)
+        indicador = st.empty()
+
+        def mostrar_progresso(pagina, total):
+            indicador.progress(
+                (pagina - 1) / total,
+                text=f"Lendo {arquivo.name} · página {pagina} de {total}",
+            )
+
+        try:
+            resultado = leitor(documento, progresso=mostrar_progresso)
+        finally:
+            indicador.empty()
         if len(cache) >= 32:
             cache.pop(next(iter(cache)))
         cache[chave] = resultado
