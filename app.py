@@ -15,6 +15,7 @@ from recorrencia_avulsa import (
 )
 from busca_clientes_cidade import listar_clientes_para_autocomplete, filtrar_autocomplete
 from extratos_bancos_pdf import extrair_pdf_bancario
+from extratos_ocr import ler_asaas_imagem, ler_infinitepay_imagem
 import re
 import unicodedata
 import requests
@@ -1215,51 +1216,22 @@ def _ler_pdf_digital(documento):
     return registros
 
 
-def _ler_pdf_imagem_asaas(documento):
-    """OCR apenas quando o PDF não possui texto extraível.
+def ler_ocr_na_sessao(documento, arquivo, leitor):
+    chave = (leitor.__name__, hashlib.sha256(arquivo.getvalue()).hexdigest())
+    cache = st.session_state.setdefault("extratos_ocr", {})
+    if chave not in cache:
+        resultado = leitor(documento)
+        if len(cache) >= 32:
+            cache.pop(next(iter(cache)))
+        cache[chave] = resultado
+    return cache[chave]
 
-    Exige pytesseract, Pillow e Tesseract instalados no servidor.
-    Considera apenas linhas iniciadas por data e terminadas por valor,
-    evitando confundir saldos de abertura/fechamento com movimentações.
-    """
-    try:
-        import pytesseract
-        from PIL import Image
-    except ImportError as exc:
-        raise ValueError(
-            "Este PDF é uma imagem. Instale pytesseract e Pillow "
-            "no requirements.txt e tesseract-ocr no packages.txt."
-        ) from exc
 
-    padrao_linha = re.compile(
-        r"^\s*(\d{2}/\d{2}/\d{4})\s+(.+?)\s+"
-        r"R\$\s*([+\-−]?\s*[\d.]+,\d{2})\s*$",
-        re.IGNORECASE,
+def tabela_ocr(registros):
+    return pd.DataFrame(
+        [(data, descricao, valor / 100) for data, descricao, valor in registros],
+        columns=["Data", "Descrição", "Valor"],
     )
-    registros = []
-    for pagina in documento:
-        # 2x oferece boa leitura mantendo consumo moderado de memória.
-        pix = pagina.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
-        imagem = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-        texto = pytesseract.image_to_string(imagem, config="--psm 6")
-        for linha in texto.splitlines():
-            linha = re.sub(r"\s+", " ", linha).strip()
-            encontrado = padrao_linha.match(linha)
-            if not encontrado:
-                continue
-            data, descricao, valor_texto = encontrado.groups()
-            valor = converter_numero(valor_texto.replace("−", "-").replace(" ", ""))
-            if valor is None:
-                continue
-            # OCR pode confundir a primeira letra de 'Cobrança'.
-            # A combinação 'recebida - fatura' é específica do Asaas.
-            descricao_norm = normalizar(descricao)
-            if "recebida" in descricao_norm and "fatura" in descricao_norm:
-                descricao = "Cobrança recebida - " + re.sub(
-                    r"^.*?recebida\s*-\s*", "", descricao, count=1, flags=re.IGNORECASE
-                )
-            registros.append({"Data": data, "Descrição": descricao, "Valor": valor})
-    return registros
 
 
 def ler_pdf(arquivo):
@@ -1272,7 +1244,11 @@ def ler_pdf(arquivo):
             if texto_total:
                 registros = _ler_pdf_digital(documento)
             else:
-                registros = _ler_pdf_imagem_asaas(documento)
+                registros_ocr, avisos = ler_ocr_na_sessao(documento, arquivo, ler_asaas_imagem)
+                tabela = tabela_ocr(registros_ocr)
+                if avisos:
+                    tabela.attrs["avisos_ocr"] = avisos
+                return tabela
 
     if not registros:
         raise ValueError(
@@ -1446,21 +1422,13 @@ def converter_numero_flexivel(valor):
 
 
 def texto_pdf_em_linhas(arquivo):
-    documento = fitz.open(
-        stream=arquivo.getvalue(),
-        filetype="pdf"
-    )
-
-    linhas = []
-
-    for pagina in documento:
-        linhas += [
+    with fitz.open(stream=arquivo.getvalue(), filetype="pdf") as documento:
+        return [
             re.sub(r"\s+", " ", linha).strip()
+            for pagina in documento
             for linha in pagina.get_text().splitlines()
             if linha.strip()
         ]
-
-    return linhas
 
 
 def detectar_origem_outro_extrato(linhas):
@@ -1887,6 +1855,26 @@ def ler_outro_pdf_generico(linhas):
 
 def ler_outro_pdf(arquivo):
     linhas = texto_pdf_em_linhas(arquivo)
+    if not linhas:
+        with fitz.open(stream=arquivo.getvalue(), filetype="pdf") as documento:
+            registros, avisos = ler_ocr_na_sessao(documento, arquivo, ler_infinitepay_imagem)
+        entradas = [
+            {
+                "Data": data,
+                "Descrição": descricao,
+                "Valor": valor / 100,
+                "Considerar": not any(
+                    palavra in normalizar(descricao) for palavra in PALAVRAS_IGNORAR_OUTRO_EXTRATO
+                ),
+            }
+            for data, descricao, valor in registros if valor > 0
+        ]
+        tabela = montar_tabela_outro_extrato(entradas)
+        if avisos:
+            tabela.attrs["avisos_ocr"] = avisos
+            tabela.attrs["movimentacoes_ocr"] = registros
+        return tabela, "InfinitePay"
+
     origem = detectar_origem_outro_extrato(linhas)
 
     if origem == "Stone":
@@ -2694,6 +2682,10 @@ if st.session_state.pagina_lider == "Extratos":
                 vencimento = proximo_dia_10()
 
                 dados = processar_arquivo(arquivo)
+                revisoes_ocr = []
+                assinatura_atual_outro = ""
+                if dados.attrs.get("avisos_ocr"):
+                    revisoes_ocr.append((arquivo.name, dados.attrs["avisos_ocr"], dados))
 
                 visiveis = dados[
                     dados["Classificação"].isin(
@@ -2907,6 +2899,13 @@ if st.session_state.pagina_lider == "Extratos":
                                     ) = processar_outro_extrato(
                                         arquivo_outro
                                     )
+
+                                    if dados_outro.attrs.get("avisos_ocr"):
+                                        revisoes_ocr.append((
+                                            arquivo_outro.name,
+                                            dados_outro.attrs["avisos_ocr"],
+                                            tabela_ocr(dados_outro.attrs["movimentacoes_ocr"]),
+                                        ))
 
                                     # Segurança contra o erro de CheckboxColumn
                                     # receber FLOAT em vez de booleano.
@@ -3189,6 +3188,28 @@ if st.session_state.pagina_lider == "Extratos":
                     )
         
                         
+                    revisao_confirmada = True
+                    if revisoes_ocr:
+                        st.warning("A leitura automática precisa de revisão manual antes da emissão.")
+                        for nome_pdf, avisos_pdf, movimentos_pdf in revisoes_ocr:
+                            with st.expander(f"Conferir lançamentos de {nome_pdf}"):
+                                for aviso_pdf in avisos_pdf:
+                                    st.write(aviso_pdf)
+                                st.dataframe(
+                                    movimentos_pdf[["Data", "Descrição", "Valor"]],
+                                    use_container_width=True,
+                                    hide_index=True,
+                                )
+                        assinatura_revisao = hashlib.sha256(repr((
+                            arquivo.name, hashlib.sha256(arquivo.getvalue()).hexdigest(),
+                            assinatura_atual_outro, EMPRESA_SELECIONADA,
+                            round(faturamento, 2), round(float(valor_final_boleto), 2),
+                        )).encode()).hexdigest()
+                        revisao_confirmada = st.checkbox(
+                            "Conferi os lançamentos e o valor final da cobrança com os extratos.",
+                            key=f"revisao_ocr_{indice}_{assinatura_revisao}",
+                        )
+
                     st.markdown(f"#### Cobrança Asaas — {EMPRESA_SELECIONADA}")
                     col_venc, col_botao = st.columns([2, 1])
                     descricao_boleto = "Royalties"
@@ -3220,7 +3241,7 @@ if st.session_state.pagina_lider == "Extratos":
                         key=chave_boleto,
                         type="primary",
                         use_container_width=True,
-                        disabled=valor_final_boleto <= 0
+                        disabled=valor_final_boleto <= 0 or not revisao_confirmada,
                     )
         
                     assinatura_boleto_atual = (
@@ -3234,7 +3255,7 @@ if st.session_state.pagina_lider == "Extratos":
                     )
                     chave_resultado = f"resultado_boleto_{indice}"
                     chave_assinatura = f"assinatura_resultado_boleto_{indice}"
-                    if clicou_emitir_boleto:
+                    if clicou_emitir_boleto and revisao_confirmada:
                         st.session_state.pop(chave_resultado, None)
                         st.session_state.pop(chave_assinatura, None)
                         try:
