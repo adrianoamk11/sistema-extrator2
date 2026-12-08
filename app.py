@@ -21,7 +21,6 @@ import requests
 import hashlib
 from datetime import date, timedelta
 from dateutil.relativedelta import relativedelta
-from functools import partial
 from io import BytesIO
 from pathlib import Path
 
@@ -2065,17 +2064,6 @@ def assinatura_arquivos_adicionais(arquivos):
     return hash_total.hexdigest()
 
 
-def leitura_extrato(arquivo, processador, anteriores, atuais):
-    # A identidade inclui o conteúdo para distinguir arquivos com o mesmo nome.
-    chave = (processador.__name__, arquivo.name, hashlib.sha256(arquivo.getvalue()).digest())
-    if chave not in atuais:
-        if chave in anteriores:
-            atuais[chave] = anteriores[chave]
-        else:
-            atuais[chave] = processador(arquivo)
-    return atuais[chave]
-
-
 # ============================================================
 # EXPORTAÇÃO DO RELATÓRIO GERAL
 # ============================================================
@@ -2662,7 +2650,6 @@ if st.session_state.pagina_lider == "Extratos":
             help="Remove todos os extratos carregados desta remessa."
         ):
             st.session_state.uploader_key += 1
-            st.session_state.pop("leituras_extratos", None)
 
             # Limpa também os editores das remessas anteriores.
             chaves_para_apagar = [
@@ -2677,7 +2664,6 @@ if st.session_state.pagina_lider == "Extratos":
             st.rerun()
 
     if not arquivos:
-        st.session_state.pop("leituras_extratos", None)
         st.info(
             "Selecione um ou vários arquivos PDF, Excel ou CSV para começar."
         )
@@ -2689,8 +2675,6 @@ if st.session_state.pagina_lider == "Extratos":
 
         resultados = []
         detalhes_exportacao = {}
-        leituras_anteriores = st.session_state.get("leituras_extratos", {})
-        leituras_atuais = {}
 
         st.subheader("Resumo dos arquivos")
         st.caption(
@@ -2709,9 +2693,7 @@ if st.session_state.pagina_lider == "Extratos":
                 royalties = None
                 vencimento = proximo_dia_10()
 
-                dados = leitura_extrato(
-                    arquivo, processar_arquivo, leituras_anteriores, leituras_atuais
-                )
+                dados = processar_arquivo(arquivo)
 
                 visiveis = dados[
                     dados["Classificação"].isin(
@@ -2922,11 +2904,9 @@ if st.session_state.pagina_lider == "Extratos":
                                     (
                                         dados_outro,
                                         origem_outro,
-                                    ) = leitura_extrato(
-                                        arquivo_outro, processar_outro_extrato,
-                                        leituras_anteriores, leituras_atuais
+                                    ) = processar_outro_extrato(
+                                        arquivo_outro
                                     )
-                                    dados_outro = dados_outro.copy()
 
                                     # Segurança contra o erro de CheckboxColumn
                                     # receber FLOAT em vez de booleano.
@@ -3349,22 +3329,22 @@ if st.session_state.pagina_lider == "Extratos":
         # DOWNLOAD DO RELATÓRIO GERAL
         # ========================================================
         
-        # Retém somente os arquivos presentes nesta remessa.
-        st.session_state["leituras_extratos"] = leituras_atuais
         resumo = pd.DataFrame(resultados)
+
+        excel_geral = gerar_excel_geral(
+        resumo,
+        detalhes_exportacao
+    )
+        
         st.download_button(
             "📥 Baixar relatório geral em Excel",
-            data=partial(gerar_excel_geral, resumo, detalhes_exportacao),
+            data=excel_geral,
             file_name="relatorio_geral_faturamento.xlsx",
-            key="download_relatorio_geral",
-            on_click="ignore",
             mime=(
                 "application/vnd.openxmlformats-officedocument."
                 "spreadsheetml.sheet"
             ),
         )
-else:
-    st.session_state.pop("leituras_extratos", None)
 
 
 # Histórico discreto: na tela inicial e após o relatório geral quando houver extratos.
