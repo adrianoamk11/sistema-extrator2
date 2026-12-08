@@ -15,7 +15,7 @@ from recorrencia_avulsa import (
 )
 from busca_clientes_cidade import listar_clientes_para_autocomplete, filtrar_autocomplete
 from extratos_bancos_pdf import extrair_pdf_bancario
-from extratos_ocr import ler_asaas_imagem, ler_infinitepay_imagem
+from extratos_ocr import LEITURA_OCR, ler_asaas_imagem, ler_infinitepay_imagem
 import re
 import unicodedata
 import requests
@@ -96,7 +96,7 @@ if not st.session_state.autenticado:
         if logo_login.exists():
             st.image(str(logo_login), width=315)
         st.markdown("""
-        <div id="extrator-ocr-progresso" style="padding-top:1rem">
+        <div id="extrator-ocr-memoria" style="padding-top:1rem">
           <div style="font-size:.81rem;letter-spacing:.1em;color:#177A45;font-weight:800">
             GESTÃO FINANCEIRA
           </div>
@@ -1229,7 +1229,9 @@ def ler_ocr_na_sessao(documento, arquivo, leitor):
             )
 
         try:
-            resultado = leitor(documento, progresso=mostrar_progresso)
+            indicador.info("Aguardando o leitor de PDFs.")
+            with LEITURA_OCR:
+                resultado = leitor(documento, progresso=mostrar_progresso)
         finally:
             indicador.empty()
         if len(cache) >= 32:

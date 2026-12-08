@@ -7,8 +7,13 @@ import re
 import subprocess
 import unicodedata
 from datetime import date
+from threading import Lock
 
 import fitz
+
+# O cache do renderizador é compartilhado. Uma leitura pesada por processo
+# evita multiplicar os picos quando várias sessões importam PDFs juntos.
+LEITURA_OCR = Lock()
 
 DATA_ASAAS = re.compile(r"\d{2}/\d{2}/\d{4}")
 VALOR_BR = r"(?:\d{1,3}(?:\.\d{3})+|\d+),\d{2}"
@@ -31,15 +36,23 @@ def reconhecer(pagina, zoom, *, recorte=None, posicoes=False):
     """Processa uma página ou coluna por vez, limitando o paralelismo do OCR."""
     area = recorte or pagina.rect
     zoom = min(zoom, (8_000_000 / (area.width * area.height)) ** 0.5)
-    imagem = pagina.get_pixmap(
-        matrix=fitz.Matrix(zoom, zoom), clip=recorte, colorspace=fitz.csGRAY, alpha=False,
-    )
+    try:
+        imagem = pagina.get_pixmap(
+            matrix=fitz.Matrix(zoom, zoom), clip=recorte, colorspace=fitz.csGRAY, alpha=False,
+        )
+        origem_x, origem_y = imagem.x, imagem.y
+        png = imagem.tobytes("png")
+        del imagem
+    finally:
+        # O Asaas pode representar cada caractere como uma pequena imagem.
+        # Os objetos decodificados já usados não precisam ficar no cache.
+        fitz.TOOLS.store_shrink(100)
     comando = ["tesseract", "stdin", "stdout", "--psm", "6"]
     if posicoes:
         comando.append("tsv")
     try:
         resultado = subprocess.run(
-            comando, input=imagem.tobytes("png"), capture_output=True, check=True,
+            comando, input=png, capture_output=True, check=True,
             timeout=45, env={**os.environ, "OMP_THREAD_LIMIT": "1"},
         ).stdout.decode("utf-8")
     except (OSError, subprocess.SubprocessError) as erro:
@@ -52,8 +65,8 @@ def reconhecer(pagina, zoom, *, recorte=None, posicoes=False):
         return resultado.splitlines()
     return [
         (
-            (int(linha["left"]) + imagem.x) / zoom,
-            (int(linha["top"]) + int(linha["height"]) / 2 + imagem.y) / zoom,
+            (int(linha["left"]) + origem_x) / zoom,
+            (int(linha["top"]) + int(linha["height"]) / 2 + origem_y) / zoom,
             linha["text"],
         )
         for linha in csv.DictReader(io.StringIO(resultado), delimiter="\t")
