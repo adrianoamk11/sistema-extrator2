@@ -1,4 +1,5 @@
-const CACHE='bartie-pwa-v12';
+const VERSION=13;
+const CACHE='bartie-pwa-v'+VERSION;
 const ASSETS=['/','/index.html','/manifest.webmanifest','/icon-192.png','/icon-512.png'];
 self.addEventListener('install',event=>event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(ASSETS.map(url=>new Request(url,{cache:'reload'})))).then(()=>self.skipWaiting())));
 self.addEventListener('activate',event=>event.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(key=>key.startsWith('bartie-pwa-')&&key!==CACHE).map(key=>caches.delete(key)))).then(()=>self.clients.claim())));
@@ -11,3 +12,4 @@ self.addEventListener('fetch',event=>{
  event.respondWith(caches.match(req,{ignoreSearch:true}).then(cached=>cached||fetch(req)));
  }
 });
+self.addEventListener('message',event=>{if(event.data?.type==='BARTIE_GET_VERSION'){event.source?.postMessage({type:'BARTIE_VERSION',version:VERSION})}else if(event.data?.type==='BARTIE_ACTIVATE'){event.waitUntil(self.skipWaiting())}});
