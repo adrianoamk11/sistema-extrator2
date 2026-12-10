@@ -67,6 +67,7 @@ nav a.whatsapp-nav span{background:#16803D}
 #orcamento .result strong{font-size:30px;line-height:1.25}
 @media(max-width:620px){#orcamento>.card{padding:12px}#orcamento .fields{gap:0 8px}#orcamento label:not(.checks label){font-size:13px}}
 @media(max-width:360px){#orcamento .fields{grid-template-columns:repeat(2,minmax(0,1fr))}#orcamento .fields label{min-height:2.6em;display:flex;align-items:flex-end}#orcamento select,#orcamento input[type="number"]{padding-inline:8px}}
+.app-update:not([hidden]){position:fixed;top:calc(env(safe-area-inset-top,0px) + 8px);left:50%;transform:translateX(-50%);width:min(calc(100% - 20px),520px);max-width:100%;z-index:100;box-shadow:0 5px 22px #6D071533;margin:0;padding:12px}.app-update h3{font-size:16px;margin:0 0 3px}.app-update p{font-size:13px;line-height:1.35}.app-update button{min-height:44px}
 </style></head><body><header><div class="brand">bartiê<span style="color:#D37A80">.</span><small>pet sitter</small></div><span class="tag">Chapecó · SC</span></header><main><aside id="appUpdate" class="card app-update" hidden aria-live="polite"><div><h3>Nova versão disponível</h3><p class="muted" id="updateHelp">Atualize para aproveitar as melhorias. Conclua seu orçamento antes de atualizar.</p></div><button id="updateNow" type="button">Atualizar agora</button></aside><div class="hero" id="inicio"><div><div class="eyebrow">Cuidado que faz sentir em casa</div><h1>Você viaja.<br>Seu pet fica bem.</h1><p>Carinho, companhia e rotina no conforto do próprio lar, com a Vitória.</p><a class="button" href="#orcamento">Simular meu orçamento</a></div><svg class="art" viewBox="0 0 320 230" role="img" aria-label="Ilustração de um cachorro e um gato"><circle cx="165" cy="117" r="105" fill="#FAEEE0"/><path d="M65 160Q48 110 80 76L67 40Q105 26 115 67Q142 57 163 72L187 40Q215 54 197 103Q220 147 180 171Q127 195 65 160" fill="#c38d63"/><path d="M90 108Q105 94 117 109M151 109Q164 94 176 109" stroke="#3c3932" stroke-width="5" fill="none" stroke-linecap="round"/><ellipse cx="135" cy="131" rx="29" ry="23" fill="#f8ead8"/><ellipse cx="135" cy="121" rx="9" ry="6" fill="#3c3932"/><path d="M135 127v8m-13 1q13 11 26 0" stroke="#3c3932" stroke-width="3" fill="none"/><path d="M203 171L197 113L223 127Q240 122 256 127L277 110L280 166Q274 204 241 205Q210 205 203 171" fill="#D37A80"/><path d="M215 154q7-7 14 0m18 0q7-7 14 0" stroke="#4B1821" stroke-width="4" fill="none" stroke-linecap="round"/><path d="M235 166l9 0-4 5z" fill="#f3c0aa"/><path d="M220 167l-18-3m19 9-19 3m53-9 19-3m-19 9 19 3" stroke="#4B1821" stroke-width="2"/><path d="M237 52c-12-17-33 2 0 23 33-21 12-40 0-23" fill="#6D0715"/></svg></div>
 <div class="card install" id="installCard" hidden><div><h3>Leve a Bartiê com você</h3><p class="muted" id="installHelp">Adicione à tela inicial para abrir como aplicativo.</p></div><button type="button" id="installBtn">Instalar aplicativo</button></div><section id="servicos"><div class="eyebrow">Bem-estar em primeiro lugar</div><h2>O que seu pet recebe</h2><div class="grid"><div class="card"><h3>Alimentação</h3><p>Ração e água fresca conforme a rotina.</p></div><div class="card"><h3>Higiene</h3><p>Limpeza do espaço, potes e caixa de areia.</p></div><div class="card"><h3>Companhia</h3><p>Brincadeiras, atenção e carinho.</p></div><div class="card"><h3>Fotos e vídeos</h3><p>Atualizações durante o atendimento.</p></div><div class="card"><h3>Passeios</h3><p>Atividade conforme as necessidades do pet.</p></div><div class="card"><h3>Cuidados extras</h3><p>Rotinas especiais combinadas previamente.</p></div></div></section>
 
@@ -100,19 +101,54 @@ installBtn.addEventListener('click',async()=>{
 const navLinks=[...document.querySelectorAll('nav a[href^="#"]')];
 function markActive(){let active=navLinks[0];for(const a of navLinks){const el=document.querySelector(a.getAttribute('href'));if(el&&el.getBoundingClientRect().top<=150)active=a}navLinks.forEach(a=>a===active?a.setAttribute('aria-current','location'):a.removeAttribute('aria-current'))}
 window.addEventListener('scroll',markActive,{passive:true});markActive();
-const APP_VERSION=15;
-if('serviceWorker'in navigator){
- const updateCard=document.getElementById('appUpdate'),updateBtn=document.getElementById('updateNow'),updateHelp=document.getElementById('updateHelp');
- let registration=null,availableVersion=APP_VERSION,checking=false;
- function showUpdate(version){if(Number.isInteger(version)&&version>APP_VERSION){availableVersion=Math.max(availableVersion,version);updateCard.hidden=false}}
- function askVersion(worker){if(worker)worker.postMessage({type:'BARTIE_GET_VERSION'})}
- navigator.serviceWorker.addEventListener('message',e=>{if(e.data?.type==='BARTIE_VERSION')showUpdate(e.data.version)});
- navigator.serviceWorker.addEventListener('controllerchange',()=>askVersion(navigator.serviceWorker.controller));
- function watchWorker(worker){if(!worker)return;worker.addEventListener('statechange',()=>{if(worker.state==='installed'||worker.state==='activated')askVersion(worker)})}
- async function checkUpdate(){if(!registration||checking||!navigator.onLine)return;checking=true;try{await registration.update();askVersion(registration.waiting);askVersion(navigator.serviceWorker.controller)}catch(e){console.warn('PWA update:',e)}finally{checking=false}}
- updateBtn.addEventListener('click',async()=>{if(!navigator.onLine){updateHelp.textContent='Conecte-se à internet para atualizar.';return}updateBtn.disabled=true;updateBtn.textContent='Atualizando…';try{if(registration?.waiting)registration.waiting.postMessage({type:'BARTIE_ACTIVATE'});const url=new URL(location.href);url.searchParams.set('v',String(availableVersion));location.replace(url.href)}catch(e){updateBtn.disabled=false;updateBtn.textContent='Atualizar agora';updateHelp.textContent='Não foi possível atualizar. Tente novamente.'}});
- window.addEventListener('load',async()=>{try{registration=await navigator.serviceWorker.register('/sw.js',{updateViaCache:'none'});registration.addEventListener('updatefound',()=>watchWorker(registration.installing));watchWorker(registration.installing);askVersion(registration.waiting);askVersion(navigator.serviceWorker.controller);checkUpdate()}catch(e){console.warn('PWA:',e)}});
- window.addEventListener('focus',checkUpdate);window.addEventListener('pageshow',checkUpdate);window.addEventListener('online',checkUpdate);document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkUpdate()});setInterval(()=>{if(!document.hidden)checkUpdate()},300000);
-}
-
+const APP_VERSION=16;
+(function(){
+ const card=document.getElementById('appUpdate'),btn=document.getElementById('updateNow'),help=document.getElementById('updateHelp');
+ const ACK='bartie-confirmed-version',PENDING='bartie-pending-version';
+ const service='serviceWorker' in navigator?navigator.serviceWorker:null;
+ let registration=null,availableVersion=APP_VERSION,checking=false,confirmed=0;
+ function get(key){try{return Number(localStorage.getItem(key))||0}catch(e){return 0}}
+ function set(key,val){try{localStorage.setItem(key,String(val))}catch(e){}}
+ function clear(key){try{localStorage.removeItem(key)}catch(e){}}
+ function acknowledge(v){confirmed=v;set(ACK,v);clear(PENDING)}
+ function initialConfirmed(saved,pending,current,returning){return pending&&current>=pending?current:saved||(!returning?current:current-1)}
+ const saved=get(ACK),pending=get(PENDING);
+ const returning=Boolean(service?.controller)||installed()||get('bartie-app-installed')===1;
+ confirmed=initialConfirmed(saved,pending,APP_VERSION,returning);
+ if(!saved||pending&&APP_VERSION>=pending)set(ACK,confirmed);
+ if(pending&&APP_VERSION>=pending)clear(PENDING);
+ function showUpdate(v){
+  if(!Number.isInteger(v)||v<1)return;
+  availableVersion=Math.max(availableVersion,v);
+  const needsUpdate=availableVersion>confirmed||availableVersion>APP_VERSION;
+  card.hidden=!needsUpdate;
+  if(needsUpdate)help.textContent=availableVersion>APP_VERSION?'Uma nova versão está disponível. Conclua seu orçamento antes de atualizar.':'Uma nova versão foi carregada. Toque em Atualizar agora para confirmar.';
+ }
+ showUpdate(APP_VERSION);
+ function ask(worker){try{worker?.postMessage({type:'BARTIE_GET_VERSION'})}catch(e){}}
+ function watch(worker){if(worker)worker.addEventListener('statechange',()=>{if(worker.state==='installed'||worker.state==='activated')ask(worker)})}
+ async function check(){
+  if(checking||!navigator.onLine)return;checking=true;
+  try{
+   const response=await fetch('/sw.js?version-check='+Date.now(),{cache:'no-store'});
+   if(response.ok){const source=await response.text();const match=source.match(/const VERSION\s*=\s*(\d+)\s*;/);if(match)showUpdate(Number(match[1]))}
+  }catch(e){}
+  try{if(registration){await registration.update();ask(registration.waiting);ask(service?.controller)}}catch(e){}finally{checking=false}
+ }
+ btn.addEventListener('click',()=>{
+  if(availableVersion<=APP_VERSION){acknowledge(APP_VERSION);card.hidden=true;return}
+  if(!navigator.onLine){help.textContent='Conecte-se à internet para atualizar.';return}
+  btn.disabled=true;btn.textContent='Atualizando…';set(PENDING,availableVersion);
+  try{registration?.waiting?.postMessage({type:'BARTIE_ACTIVATE'});const url=new URL(location.href);url.searchParams.set('v',String(availableVersion));url.searchParams.set('refresh',String(Date.now()));location.replace(url.href)}catch(e){clear(PENDING);btn.disabled=false;btn.textContent='Atualizar agora';help.textContent='Não foi possível atualizar. Tente novamente.'}
+ });
+ if(service){
+  service.addEventListener('message',e=>{if(e.data?.type==='BARTIE_VERSION')showUpdate(e.data.version)});
+  service.addEventListener('controllerchange',()=>{ask(service.controller);check()});
+  window.addEventListener('load',async()=>{try{registration=await service.register('/sw.js',{updateViaCache:'none'});registration.addEventListener('updatefound',()=>watch(registration.installing));watch(registration.installing);ask(registration.waiting);ask(service.controller)}catch(e){}check()});
+ }
+ check();
+ window.addEventListener('focus',check);window.addEventListener('pageshow',check);window.addEventListener('online',check);
+ document.addEventListener('visibilitychange',()=>{if(!document.hidden)check()});
+ setInterval(()=>{if(!document.hidden)check()},60000);
+})();
 </script></body></html>
