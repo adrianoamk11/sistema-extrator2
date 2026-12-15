@@ -4,7 +4,7 @@ import fitz
 import time
 from st_keyup import st_keyup
 from conciliacao_fiscal import (
-    NOTA_COM_ERRO, NOTA_EMITIDA, NOTA_NAO_EMITIDA, NOTA_NAO_VERIFICADA,
+    NOTA_CANCELADA, NOTA_EMITIDA, NOTA_NAO_EMITIDA, NOTA_PENDENTE,
     NOTA_SEM_LINK, consultar_nfse_do_historico,
 )
 from operacao_financeira import (
@@ -24,6 +24,7 @@ import unicodedata
 import requests
 import hashlib
 from datetime import date, datetime, timedelta
+from html import escape
 from zoneinfo import ZoneInfo
 from dateutil.relativedelta import relativedelta
 from io import BytesIO
@@ -2543,6 +2544,13 @@ STATUS_ASAAS_PT = {
     "CANCELLED": "Cancelado",
     "DELETED": "Excluído",
 }
+STATUS_PAGOS_ASAAS = {"CONFIRMED", "RECEIVED", "RECEIVED_IN_CASH", "DUNNING_RECEIVED"}
+ROTULOS_NOTA_HISTORICO = {
+    NOTA_EMITIDA: "Abrir nota",
+    NOTA_NAO_EMITIDA: "Sem nota",
+    NOTA_PENDENTE: "Pendente",
+    NOTA_CANCELADA: "Cancelada",
+}
 
 
 def traduzir_status_asaas(status):
@@ -2617,9 +2625,7 @@ def consultar_historico_asaas(ano, mes, *, somente_pagos=False):
         data_registro = str(pagamento.get(campo_data) or "")[:10]
         if not (inicio.isoformat() <= data_registro <= fim.isoformat()):
             continue
-        if somente_pagos and pagamento.get("status") not in {
-            "CONFIRMED", "RECEIVED", "RECEIVED_IN_CASH", "DUNNING_RECEIVED",
-        }:
+        if somente_pagos and pagamento.get("status") not in STATUS_PAGOS_ASAAS:
             continue
         registros.append(pagamento)
     return registros
@@ -2636,14 +2642,17 @@ def clientes_historico_asaas(cobrancas):
 
 
 def carregar_historico_financeiro(ano, mes):
-    cobrancas = consultar_historico_asaas(ano, mes, somente_pagos=True)
+    emitidas = consultar_historico_asaas(ano, mes)
+    pagas_no_mes = consultar_historico_asaas(ano, mes, somente_pagos=True)
+    ids_pagos_no_mes = {cobranca.get("id") for cobranca in pagas_no_mes}
+    cobrancas = list({cobranca.get("id"): cobranca for cobranca in emitidas + pagas_no_mes}.values())
     clientes = {}
     falha_clientes = False
     try:
         clientes = clientes_historico_asaas(cobrancas)
     except (RuntimeError, requests.RequestException, ValueError):
         falha_clientes = True
-    notas, codigos = consultar_nfse_do_historico(
+    notas, _ = consultar_nfse_do_historico(
         ASAAS_BASE_URL, cabecalhos_asaas(), cobrancas, requests.get,
     )
     linhas = []
@@ -2651,44 +2660,94 @@ def carregar_historico_financeiro(ano, mes):
         cliente = clientes.get(str(cobranca.get("customer") or ""), {})
         nome = cliente.get("name") or "Cliente não identificado"
         situacao, pdf = notas[str(cobranca.get("id") or "")]
+        valor = float(cobranca.get("value") or 0)
+        pago = cobranca.get("status") in STATUS_PAGOS_ASAAS
         linhas.append({
             "Emissão": str(cobranca.get("dateCreated") or "")[:10],
             "BOX": extrair_numero_box(nome),
             "Nome ou razão social": nome,
             "CPF/CNPJ": cliente.get("cpfCnpj") or "",
             "Descrição": str(cobranca.get("description") or ""),
-            "Valor pago (R$)": float(cobranca.get("value") or 0),
+            "Valor do boleto (R$)": valor,
+            "Valor pago (R$)": valor if pago else None,
             "Pagamento": str(cobranca.get("paymentDate") or "")[:10],
             "Vencimento": str(cobranca.get("dueDate") or "")[:10],
             "Situação": traduzir_status_asaas(cobranca.get("status")),
             "Nota fiscal": pdf,
             "Situação da nota": situacao,
             "Boleto": str(cobranca.get("bankSlipUrl") or cobranca.get("invoiceUrl") or ""),
+            "Pago no mês": cobranca.get("id") in ids_pagos_no_mes,
         })
     tabela = pd.DataFrame(linhas, columns=[
         "Emissão", "BOX", "Nome ou razão social", "CPF/CNPJ", "Descrição",
-        "Valor pago (R$)", "Pagamento", "Vencimento", "Situação", "Nota fiscal",
-        "Situação da nota", "Boleto",
+        "Valor do boleto (R$)", "Valor pago (R$)", "Pagamento", "Vencimento",
+        "Situação", "Nota fiscal", "Situação da nota", "Boleto", "Pago no mês",
     ])
     tabela["BOX"] = pd.to_numeric(tabela["BOX"], errors="coerce").astype("Int64")
     tabela = tabela.sort_values(["BOX", "Pagamento"], na_position="last", kind="stable").reset_index(drop=True)
-    return tabela, codigos, falha_clientes
+    return tabela, falha_clientes
+
+
+def rotular_notas_historico(tabela):
+    exibicao = tabela.drop(columns=["Situação da nota", "Pago no mês"]).copy()
+    exibicao["Nota fiscal"] = tabela["Situação da nota"].map(ROTULOS_NOTA_HISTORICO).fillna("Erro")
+    return exibicao
+
+
+def link_historico(url, rotulo):
+    if isinstance(url, str) and re.fullmatch(r"https://[^\s/]+(?:/[^\s]*)?", url):
+        return f'<a href="{escape(url, quote=True)}" target="_blank" rel="noopener noreferrer">{rotulo}</a>'
+    return "—"
+
+
+def tabela_historico_html(tabela):
+    exibicao = rotular_notas_historico(tabela).drop(columns="CPF/CNPJ")
+    exibicao = exibicao.astype(object).where(exibicao.notna(), "—")
+    for coluna in ("Valor do boleto (R$)", "Valor pago (R$)"):
+        exibicao[coluna] = exibicao[coluna].map(lambda valor: "—" if valor == "—" else formatar_moeda(valor))
+    cols = ''.join(f'<th scope="col">{escape(coluna)}</th>' for coluna in exibicao.columns)
+    linhas = []
+    for registro, pdf in zip(exibicao.to_dict("records"), tabela["Nota fiscal"]):
+        celulas = {coluna: escape(str(valor)) for coluna, valor in registro.items()}
+        celulas["Boleto"] = link_historico(registro["Boleto"], "Abrir boleto")
+        if registro["Nota fiscal"] == "Abrir nota":
+            celulas["Nota fiscal"] = link_historico(pdf, "Abrir nota")
+        elif registro["Nota fiscal"] == "Erro":
+            celulas["Nota fiscal"] = '<strong class="lider-nota-erro">Erro</strong>'
+        linhas.append('<tr>' + ''.join(f'<td>{valor}</td>' for valor in celulas.values()) + '</tr>')
+    return f'''
+        <style>
+        .lider-historico-tabela {{overflow:auto; max-height:28rem; border:1px solid rgba(128,128,128,.25); border-radius:.5rem;}}
+        .lider-historico-tabela table {{width:100%; border-collapse:separate; border-spacing:0; font-size:.875rem;}}
+        .lider-historico-tabela th {{position:sticky; top:0; z-index:1; background:var(--secondary-background-color,#f0f2f6);}}
+        .lider-historico-tabela th, .lider-historico-tabela td {{padding:.45rem .65rem; white-space:nowrap; text-align:left; border-bottom:1px solid rgba(128,128,128,.23);}}
+        .lider-historico-tabela .lider-nota-erro {{color:#cc2020;}}
+        </style>
+        <div class="lider-historico-tabela" tabindex="0" role="region" aria-label="Histórico mensal de boletos">
+            <table><thead><tr>{cols}</tr></thead><tbody>{''.join(linhas)}</tbody></table>
+        </div>
+    '''
 
 
 def exportar_historico_financeiro(tabela):
+    from openpyxl.styles import Font
+
+    exibicao = rotular_notas_historico(tabela)
     saida = BytesIO()
     with pd.ExcelWriter(saida, engine="openpyxl") as writer:
-        tabela.to_excel(writer, index=False, sheet_name="Boletos pagos")
-        planilha = writer.sheets["Boletos pagos"]
-        coluna_pdf = tabela.columns.get_loc("Nota fiscal")
-        for linha in planilha.iter_rows(min_row=2):
+        exibicao.to_excel(writer, index=False, sheet_name="Boletos")
+        planilha = writer.sheets["Boletos"]
+        coluna_pdf = exibicao.columns.get_loc("Nota fiscal")
+        for linha, url_pdf in zip(planilha.iter_rows(min_row=2), tabela["Nota fiscal"]):
             for celula in linha:
                 if celula.data_type in {"f", "e"} and isinstance(celula.value, str):
                     celula.data_type = "s"
             pdf = linha[coluna_pdf]
-            if isinstance(pdf.value, str) and pdf.value.startswith("https://"):
-                pdf.hyperlink = pdf.value
+            if pdf.value == "Abrir nota" and isinstance(url_pdf, str):
+                pdf.hyperlink = url_pdf
                 pdf.style = "Hyperlink"
+            elif pdf.value == "Erro":
+                pdf.font = Font(color="CC2020", bold=True)
         planilha.freeze_panes = "A2"
         planilha.auto_filter.ref = planilha.dimensions
     return saida.getvalue()
@@ -3452,7 +3511,7 @@ if st.session_state.pagina_lider == "Histórico":
     ]
     hoje = datetime.now(ZoneInfo("America/Sao_Paulo")).date()
     with st.expander("📚 Histórico mensal de boletos", expanded=True):
-        st.caption("Boletos do Extrator pagos no mês selecionado, com as notas vinculadas no Asaas.")
+        st.caption("Boletos do Extrator emitidos ou pagos no mês selecionado.")
         col_mes, col_ano, col_consultar = st.columns([2, 1, 1])
         mes_historico = col_mes.selectbox(
             "Mês", range(1, 13), index=hoje.month - 1,
@@ -3467,55 +3526,39 @@ if st.session_state.pagina_lider == "Histórico":
             consultar = st.button("🔎 Consultar", key="consultar_historico")
 
         assinatura = (EMPRESA_SELECIONADA, int(ano_historico), int(mes_historico))
-        consulta = st.session_state.get("consulta_historico_financeiro", {})
+        consulta = st.session_state.get("consulta_historico_mensal", {})
         if consultar or consulta.get("assinatura") != assinatura:
             consulta = {"assinatura": assinatura}
-            st.session_state["consulta_historico_financeiro"] = consulta
+            st.session_state["consulta_historico_mensal"] = consulta
             try:
-                with st.spinner("Consultando boletos pagos e notas fiscais no Asaas..."):
-                    tabela, codigos, falha_clientes = carregar_historico_financeiro(*assinatura[1:])
-                consulta.update(tabela=tabela, codigos=codigos, falha_clientes=falha_clientes)
+                with st.spinner("Consultando boletos e notas fiscais no Asaas..."):
+                    tabela, falha_clientes = carregar_historico_financeiro(*assinatura[1:])
+                consulta.update(tabela=tabela, falha_clientes=falha_clientes)
             except (RuntimeError, requests.RequestException, ValueError):
-                consulta["erro"] = "Não foi possível carregar os boletos pagos no Asaas. Clique em Consultar para tentar novamente."
+                consulta["erro"] = "Não foi possível carregar os boletos no Asaas. Clique em Consultar para tentar novamente."
 
         if "erro" in consulta:
             st.error(consulta["erro"])
         else:
             tabela = consulta["tabela"]
-            col_quantidade, col_franqueados, col_total = st.columns(3)
-            col_quantidade.metric("Boletos pagos", len(tabela))
+            pagos_no_mes = tabela.loc[tabela["Pago no mês"].eq(True)]
+            col_quantidade, col_pagos, col_franqueados, col_total = st.columns(4)
+            col_quantidade.metric("Boletos encontrados", len(tabela))
+            col_pagos.metric("Pagos no mês", len(pagos_no_mes))
             col_franqueados.metric("BOX distintos", tabela["BOX"].dropna().nunique())
-            col_total.metric("Valor total pago", formatar_moeda(tabela["Valor pago (R$)"].sum()))
+            col_total.metric("Valor pago no mês", formatar_moeda(pagos_no_mes["Valor pago (R$)"].sum()))
 
             if tabela.empty:
-                st.info("Nenhum boleto do Extrator foi identificado como pago nesse mês e empresa.")
+                st.info("Nenhum boleto do Extrator foi encontrado nesse mês e empresa.")
             else:
                 situacoes = tabela["Situação da nota"]
-                if situacoes.eq(NOTA_NAO_VERIFICADA).any():
-                    mensagem = "Não foi possível verificar algumas notas fiscais no Asaas. Clique em Consultar para tentar novamente."
-                    if consulta["codigos"] & {401, 403}:
-                        mensagem = "O Asaas recusou o acesso às notas fiscais. Confira a permissão de leitura na integração desta empresa e tente novamente."
-                    st.error(mensagem)
-                if situacoes.isin([NOTA_SEM_LINK, NOTA_COM_ERRO]).any():
-                    st.warning("Algumas notas tiveram erro de emissão ou estão com o PDF indisponível. Confira a situação na linha do boleto.")
                 if consulta["falha_clientes"]:
                     st.warning("Não foi possível carregar o cadastro de clientes. O Excel pode ficar sem nome ou CPF/CNPJ. Clique em Consultar para tentar novamente.")
 
-                exibicao = tabela.drop(columns=["CPF/CNPJ"]).copy()
-                exibicao["Situação da nota"] = situacoes.mask(
-                    situacoes.isin([NOTA_EMITIDA, NOTA_NAO_EMITIDA]), ""
-                )
-                st.dataframe(
-                    exibicao, use_container_width=True, hide_index=True,
-                    column_config={
-                        "Valor pago (R$)": st.column_config.NumberColumn(format="R$ %.2f"),
-                        "Nota fiscal": st.column_config.LinkColumn(display_text="Abrir nota"),
-                        "Boleto": st.column_config.LinkColumn(display_text="Abrir boleto"),
-                    },
-                )
+                st.html(tabela_historico_html(tabela))
 
                 opcoes_excel = {
-                    "Todos os boletos pagos": ("todos", None),
+                    "Todos os boletos": ("todos", None),
                     "Com nota emitida": ("com_nota", [NOTA_EMITIDA, NOTA_SEM_LINK]),
                     "Sem nota emitida": ("sem_nota", [NOTA_NAO_EMITIDA]),
                 }
