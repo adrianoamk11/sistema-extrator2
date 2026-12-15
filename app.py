@@ -2729,6 +2729,8 @@ def tabela_historico_html(tabela):
         .lider-historico-tabela table {{width:100%; min-width:56rem; table-layout:fixed; border-collapse:separate; border-spacing:0; font-size:.8125rem; line-height:1.3;}}
         .lider-historico-tabela th {{position:sticky; top:0; z-index:1; background:var(--secondary-background-color,#f0f2f6);}}
         .lider-historico-tabela th, .lider-historico-tabela td {{padding:.35rem .3rem; text-align:left; overflow-wrap:anywhere; vertical-align:middle; border-bottom:1px solid rgba(128,128,128,.23);}}
+        .lider-historico-tabela :is(th, td):not(:last-child) {{border-right:1px solid rgba(128,128,128,.3);}}
+        .lider-historico-tabela tbody tr:last-child td {{border-bottom:0;}}
         .lider-historico-tabela :is(th, td):is(:nth-child(5), :nth-child(6)) {{text-align:right;}}
         .lider-historico-tabela .lider-nota-erro {{color:#cc2020;}}
         </style>
