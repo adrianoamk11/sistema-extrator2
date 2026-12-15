@@ -3,7 +3,10 @@ import pandas as pd
 import fitz
 import time
 from st_keyup import st_keyup
-from conciliacao_fiscal import ErroHTTPAsaas, consultar_nfse_por_pagamento, consultar_nfse_por_mes
+from conciliacao_fiscal import (
+    NOTA_COM_ERRO, NOTA_EMITIDA, NOTA_NAO_EMITIDA, NOTA_NAO_VERIFICADA,
+    NOTA_SEM_LINK, consultar_nfse_do_historico,
+)
 from operacao_financeira import (
     operacao_financeira_unica, marcar_resultado_inconclusivo,
     resposta_inconclusiva,
@@ -20,7 +23,8 @@ import re
 import unicodedata
 import requests
 import hashlib
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 from dateutil.relativedelta import relativedelta
 from io import BytesIO
 from pathlib import Path
@@ -2190,7 +2194,7 @@ def clientes_avulsos_em_cache():
             and time.monotonic() - cache.get("quando", 0) < 120):
         return cache["clientes"]
     clientes = listar_clientes_para_autocomplete(
-        ASAAS_BASE_URL, cabecalhos_asaas()
+        ASAAS_BASE_URL, cabecalhos_asaas(), incluir_documento=True
     )
     st.session_state["cache_busca_avulsa"] = {
         "chave": chave, "quando": time.monotonic(), "clientes": clientes,
@@ -2546,9 +2550,10 @@ def traduzir_status_asaas(status):
     return STATUS_ASAAS_PT.get(codigo, codigo or "Não informado")
 
 
-def consultar_historico_asaas(ano, mes):
+def consultar_historico_asaas(ano, mes, *, somente_pagos=False):
     inicio = date(ano, mes, 1)
     fim = inicio + relativedelta(months=1) - timedelta(days=1)
+    campo_data = "paymentDate" if somente_pagos else "dateCreated"
     pagamentos = []
     offset = 0
     limite = 100
@@ -2557,8 +2562,8 @@ def consultar_historico_asaas(ano, mes):
             f"{ASAAS_BASE_URL}/payments",
             headers=cabecalhos_asaas(),
             params={
-                "dateCreated[ge]": inicio.isoformat(),
-                "dateCreated[le]": fim.isoformat(),
+                f"{campo_data}[ge]": inicio.isoformat(),
+                f"{campo_data}[le]": fim.isoformat(),
                 "offset": offset,
                 "limit": limite,
             },
@@ -2609,26 +2614,84 @@ def consultar_historico_asaas(ano, mes):
         # Não filtrar por billingType: a cobrança emitida pelo extrator
         # pode ser quitada por outra modalidade disponibilizada pelo Asaas.
         # A referência exclusiva "lider-royalties-" identifica a origem.
-        criado = str(pagamento.get("dateCreated") or "")[:10]
-        if not (inicio.isoformat() <= criado <= fim.isoformat()):
+        data_registro = str(pagamento.get(campo_data) or "")[:10]
+        if not (inicio.isoformat() <= data_registro <= fim.isoformat()):
             continue
-        # Inclui PENDING, OVERDUE, CONFIRMED, RECEIVED e demais situações.
+        if somente_pagos and pagamento.get("status") not in {
+            "CONFIRMED", "RECEIVED", "RECEIVED_IN_CASH", "DUNNING_RECEIVED",
+        }:
+            continue
         registros.append(pagamento)
     return registros
 
 
-def clientes_historico_asaas(ids_clientes):
-    """Nomes reutilizados da lista em cache: evita uma chamada por boleto."""
-    clientes = clientes_avulsos_em_cache()
-    nomes = {
-        str(cliente["id"]): str(cliente.get("name") or "")
-        for cliente in clientes
-        if cliente.get("id")
-    }
+def clientes_historico_asaas(cobrancas):
+    ids = {str(cobranca["customer"]) for cobranca in cobrancas if cobranca.get("customer")}
+    if not ids:
+        return {}
     return {
-        identificador: nomes.get(identificador, "Cliente não localizado")
-        for identificador in ids_clientes
+        cliente["id"]: cliente for cliente in clientes_avulsos_em_cache()
+        if cliente["id"] in ids
     }
+
+
+def carregar_historico_financeiro(ano, mes):
+    cobrancas = consultar_historico_asaas(ano, mes, somente_pagos=True)
+    clientes = {}
+    falha_clientes = False
+    try:
+        clientes = clientes_historico_asaas(cobrancas)
+    except (RuntimeError, requests.RequestException, ValueError):
+        falha_clientes = True
+    notas, codigos = consultar_nfse_do_historico(
+        ASAAS_BASE_URL, cabecalhos_asaas(), cobrancas, requests.get,
+    )
+    linhas = []
+    for cobranca in cobrancas:
+        cliente = clientes.get(str(cobranca.get("customer") or ""), {})
+        nome = cliente.get("name") or "Cliente não identificado"
+        situacao, pdf = notas[str(cobranca.get("id") or "")]
+        linhas.append({
+            "Emissão": str(cobranca.get("dateCreated") or "")[:10],
+            "BOX": extrair_numero_box(nome),
+            "Nome ou razão social": nome,
+            "CPF/CNPJ": cliente.get("cpfCnpj") or "",
+            "Descrição": str(cobranca.get("description") or ""),
+            "Valor pago (R$)": float(cobranca.get("value") or 0),
+            "Pagamento": str(cobranca.get("paymentDate") or "")[:10],
+            "Vencimento": str(cobranca.get("dueDate") or "")[:10],
+            "Situação": traduzir_status_asaas(cobranca.get("status")),
+            "Nota fiscal": pdf,
+            "Situação da nota": situacao,
+            "Boleto": str(cobranca.get("bankSlipUrl") or cobranca.get("invoiceUrl") or ""),
+        })
+    tabela = pd.DataFrame(linhas, columns=[
+        "Emissão", "BOX", "Nome ou razão social", "CPF/CNPJ", "Descrição",
+        "Valor pago (R$)", "Pagamento", "Vencimento", "Situação", "Nota fiscal",
+        "Situação da nota", "Boleto",
+    ])
+    tabela["BOX"] = pd.to_numeric(tabela["BOX"], errors="coerce").astype("Int64")
+    tabela = tabela.sort_values(["BOX", "Pagamento"], na_position="last", kind="stable").reset_index(drop=True)
+    return tabela, codigos, falha_clientes
+
+
+def exportar_historico_financeiro(tabela):
+    saida = BytesIO()
+    with pd.ExcelWriter(saida, engine="openpyxl") as writer:
+        tabela.to_excel(writer, index=False, sheet_name="Boletos pagos")
+        planilha = writer.sheets["Boletos pagos"]
+        coluna_pdf = tabela.columns.get_loc("Nota fiscal")
+        for linha in planilha.iter_rows(min_row=2):
+            for celula in linha:
+                if celula.data_type in {"f", "e"} and isinstance(celula.value, str):
+                    celula.data_type = "s"
+            pdf = linha[coluna_pdf]
+            if isinstance(pdf.value, str) and pdf.value.startswith("https://"):
+                pdf.hyperlink = pdf.value
+                pdf.style = "Hyperlink"
+        planilha.freeze_panes = "A2"
+        planilha.auto_filter.ref = planilha.dimensions
+    return saida.getvalue()
 
 
 if st.session_state.pagina_lider == "Extratos":
@@ -3381,274 +3444,121 @@ if st.session_state.pagina_lider == "Extratos":
         )
 
 
-# Histórico discreto: na tela inicial e após o relatório geral quando houver extratos.
-st.markdown("""
-<style>
-.st-key-historico_discreto [data-testid="stExpander"] summary p,
-.st-key-historico_discreto [data-testid="stExpander"] summary p * {
-    font-size: 13px !important;
-    font-weight: 400 !important;
-    line-height: 1.25 !important;
-}
-.st-key-historico_discreto [data-testid="stExpander"] {
-    margin-top: 0 !important;
-}
-</style>
-""", unsafe_allow_html=True)
-st.markdown('<div id="historico"></div>', unsafe_allow_html=True)
+# Histórico mensal da empresa selecionada.
 if st.session_state.pagina_lider == "Histórico":
     meses_pt = [
         "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
         "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro",
     ]
-    with st.container(key="historico_discreto"):
-        with st.expander("📚 Histórico mensal de boletos", expanded=True):
-            st.caption(
-                "Consulta somente leitura ao Asaas da empresa selecionada. "
-                "Exibe boletos identificados pela referência gerada neste extrator; "
-                "cobranças criadas manualmente ou por outros sistemas podem não aparecer. "
-                "Nenhum boleto é apagado."
-            )
-            col_mes, col_ano, col_consultar = st.columns([2, 1, 1])
-            mes_historico = col_mes.selectbox(
-                "Mês", range(1, 13), index=date.today().month - 1,
-                format_func=lambda numero: meses_pt[numero - 1], key="historico_mes",
-            )
-            ano_historico = col_ano.number_input(
-                "Ano", min_value=2020, max_value=2100, value=date.today().year,
-                step=1, key="historico_ano",
-            )
-            with col_consultar:
-                st.write("")
-                consultar = st.button("🔎 Consultar", key="consultar_historico")
-
-            assinatura_consulta = (EMPRESA_SELECIONADA, int(ano_historico), int(mes_historico))
-            if consultar:
-                try:
-                    with st.spinner("Consultando boletos e clientes no Asaas..."):
-                        cobrancas = consultar_historico_asaas(int(ano_historico), int(mes_historico))
-                        ids = {str(c.get("customer")) for c in cobrancas if c.get("customer")}
-                        nomes = clientes_historico_asaas(ids)
-                        linhas = []
-                        for cobranca in cobrancas:
-                            cliente_id = str(cobranca.get("customer") or "")
-                            nome = nomes.get(cliente_id, "Cliente não identificado")
-                            box = extrair_numero_box(nome)
-                            descricao = str(cobranca.get("description") or "")
-                            linhas.append({
-                                "Emissão": str(cobranca.get("dateCreated") or "")[:10],
-                                "BOX": box,
-                                "Franqueado": nome,
-                                "Descrição": descricao,
-                                "Valor (R$)": float(cobranca.get("value") or 0),
-                                "Vencimento": str(cobranca.get("dueDate") or "")[:10],
-                                "Situação": traduzir_status_asaas(cobranca.get("status")),
-                                "ID Asaas": str(cobranca.get("id") or ""),
-                                "Boleto": str(cobranca.get("bankSlipUrl") or cobranca.get("invoiceUrl") or ""),
-                            })
-                        tabela_historico = pd.DataFrame(linhas, columns=[
-                            "Emissão", "BOX", "Franqueado", "Descrição", "Valor (R$)",
-                            "Vencimento", "Situação", "ID Asaas", "Boleto",
-                        ])
-                        # Ordem numérica crescente dos BOX (7, 38, 71, 250).
-                        # BOX sem número identificado ficam ao final.
-                        tabela_historico["BOX"] = pd.to_numeric(
-                            tabela_historico["BOX"], errors="coerce"
-                        ).astype("Int64")
-                        tabela_historico = tabela_historico.sort_values(
-                            by=["BOX", "Emissão"],
-                            ascending=[True, True],
-                            na_position="last",
-                            kind="stable",
-                        ).reset_index(drop=True)
-                        st.session_state["historico_dados"] = tabela_historico
-                        st.session_state["historico_assinatura"] = assinatura_consulta
-                except Exception as erro:
-                    st.session_state.pop("historico_dados", None)
-                    st.session_state.pop("historico_assinatura", None)
-                    st.error(f"Não foi possível consultar o histórico: {erro}")
-
-            if st.session_state.get("historico_assinatura") == assinatura_consulta:
-                tabela = st.session_state["historico_dados"]
-                col_quantidade, col_franqueados, col_total = st.columns(3)
-                col_quantidade.metric("Boletos encontrados", len(tabela))
-                col_franqueados.metric("BOX distintos", tabela["BOX"].dropna().nunique())
-                col_total.metric("Valor total", formatar_moeda(tabela["Valor (R$)"].sum()))
-                if tabela.empty:
-                    st.info("Nenhum boleto deste extrator encontrado nesse mês e empresa.")
-                else:
-                    st.dataframe(tabela, use_container_width=True, hide_index=True,
-                        column_config={
-                            "Valor (R$)": st.column_config.NumberColumn(format="R$ %.2f"),
-                            "Boleto": st.column_config.LinkColumn("Abrir boleto"),
-                        })
-                    st.caption(
-                        "O total soma cobranças registradas, independentemente de estarem "
-                        "pagas, vencidas ou canceladas. Confira a coluna Situação."
-                    )
-
-                st.markdown("**Conferir BOX que deveriam receber boleto**")
-                esperados_texto = st.text_area(
-                    "Informe os números dos BOX previstos (separados por vírgula, espaço ou linha)",
-                    placeholder="Ex.: 07, 38, 71, 81",
-                    key="historico_boxes_esperados",
-                )
-                if esperados_texto.strip():
-                    tokens = re.split(r"[,;\s]+", esperados_texto.strip())
-                    invalidos = [t for t in tokens if t and not re.fullmatch(r"(?:BOX[-_ ]*)?0*\d+", t, re.I)]
-                    if invalidos:
-                        st.warning("Confira os números informados: " + ", ".join(invalidos[:10]))
-                    else:
-                        previstos = {int(re.search(r"\d+", t).group()) for t in tokens if t}
-                        encontrados = {int(x) for x in tabela["BOX"].dropna().tolist()}
-                        pendentes = sorted(previstos - encontrados)
-                        st.write(f"Previstos: **{len(previstos)}** | Com boleto: **{len(previstos & encontrados)}** | Sem boleto identificado: **{len(pendentes)}**")
-                        if pendentes:
-                            st.warning("BOX sem boleto identificado neste mês: " + ", ".join(f"{x:02d}" for x in pendentes))
-                        else:
-                            st.success("Todos os BOX informados possuem ao menos um boleto identificado.")
-                        st.caption("A conferência considera qualquer boleto deste extrator, inclusive avulsos e cancelados. Verifique a descrição e a situação antes de concluir o fechamento.")
-
-                saida = BytesIO()
-                with pd.ExcelWriter(saida, engine="openpyxl") as writer:
-                    tabela.to_excel(writer, index=False, sheet_name="Boletos do mês")
-                st.download_button(
-                    "📥 Baixar histórico em Excel", data=saida.getvalue(),
-                    file_name=f"boletos_{EMPRESA_SELECIONADA.lower().replace(' ', '_')}_{ano_historico}_{mes_historico:02d}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    key="download_historico_mensal",
-                )
-            else:
-                st.info("Selecione o mês e clique em Consultar para carregar o histórico.")
-
-    with st.expander("Consultar notas fiscais do mês", expanded=True):
-        st.caption("NFS-e autorizadas no Asaas da empresa selecionada, por data de emissão.")
+    hoje = datetime.now(ZoneInfo("America/Sao_Paulo")).date()
+    with st.expander("📚 Histórico mensal de boletos", expanded=True):
+        st.caption("Boletos do Extrator pagos no mês selecionado, com as notas vinculadas no Asaas.")
         col_mes, col_ano, col_consultar = st.columns([2, 1, 1])
-        mes_nfse = col_mes.selectbox(
-            "Mês", range(1, 13), index=date.today().month - 1,
-            format_func=lambda numero: meses_pt[numero - 1], key="mes_nfse",
+        mes_historico = col_mes.selectbox(
+            "Mês", range(1, 13), index=hoje.month - 1,
+            format_func=lambda numero: meses_pt[numero - 1], key="historico_mes",
         )
-        ano_nfse = col_ano.number_input(
-            "Ano", min_value=2020, max_value=2100, value=date.today().year,
-            step=1, key="ano_nfse",
+        ano_historico = col_ano.number_input(
+            "Ano", min_value=2020, max_value=2100, value=hoje.year,
+            step=1, key="historico_ano",
         )
         with col_consultar:
             st.write("")
-            consultar_nfse = st.button("🔎 Consultar", key="consultar_nfse_mensal")
+            consultar = st.button("🔎 Consultar", key="consultar_historico")
 
-        filtro_nfse = (EMPRESA_SELECIONADA, int(ano_nfse), int(mes_nfse))
-        if consultar_nfse:
-            st.session_state.pop("resultado_nfse_mensal", None)
+        assinatura = (EMPRESA_SELECIONADA, int(ano_historico), int(mes_historico))
+        consulta = st.session_state.get("consulta_historico_financeiro", {})
+        if consultar or consulta.get("assinatura") != assinatura:
+            consulta = {"assinatura": assinatura}
+            st.session_state["consulta_historico_financeiro"] = consulta
             try:
-                with st.spinner("Consultando notas fiscais no Asaas..."):
-                    notas = consultar_nfse_por_mes(
-                        ASAAS_BASE_URL, cabecalhos_asaas(),
-                        int(ano_nfse), int(mes_nfse), get=requests.get,
-                    )
-                    ids = {str(nota["customer"]) for nota in notas if nota.get("customer")}
-                    nomes = {}
-                    falha_nomes = False
-                    if ids:
-                        try:
-                            nomes = clientes_historico_asaas(ids)
-                        except (RuntimeError, requests.RequestException):
-                            falha_nomes = True
-                    linhas = []
-                    for nota in notas:
-                        link_pdf = str(nota.get("pdfUrl") or "").strip()
-                        linhas.append({
-                            "Número da nota": str(nota.get("number") or ""),
-                            "Cliente": nomes.get(str(nota.get("customer") or ""))
-                            or "Cliente não identificado",
-                            "Emissão": date.fromisoformat(nota["effectiveDate"]).strftime("%d/%m/%Y"),
-                            "Valor (R$)": nota.get("value"),
-                            "PDF": link_pdf if re.fullmatch(r"https://\S+", link_pdf) else None,
-                        })
-                st.session_state["resultado_nfse_mensal"] = (filtro_nfse, linhas, falha_nomes)
-            except ErroHTTPAsaas as erro:
-                st.error(f"O Asaas recusou a consulta de notas fiscais (HTTP {erro.codigo}).")
-                if erro.codigo in (401, 403):
-                    st.caption("Confira a autorização de leitura de notas fiscais na integração da empresa.")
-            except requests.Timeout:
-                st.error("O Asaas demorou para responder à consulta de notas fiscais. Tente novamente.")
-            except requests.RequestException:
-                st.error("Falha de conexão com o Asaas durante a consulta de notas fiscais. Tente novamente.")
-            except RuntimeError as erro:
-                st.error(str(erro))
+                with st.spinner("Consultando boletos pagos e notas fiscais no Asaas..."):
+                    tabela, codigos, falha_clientes = carregar_historico_financeiro(*assinatura[1:])
+                consulta.update(tabela=tabela, codigos=codigos, falha_clientes=falha_clientes)
+            except (RuntimeError, requests.RequestException, ValueError):
+                consulta["erro"] = "Não foi possível carregar os boletos pagos no Asaas. Clique em Consultar para tentar novamente."
 
-        resultado_mensal = st.session_state.get("resultado_nfse_mensal")
-        if resultado_mensal and resultado_mensal[0] == filtro_nfse:
-            linhas = resultado_mensal[1]
-            if linhas:
-                if len(resultado_mensal) > 2 and resultado_mensal[2]:
-                    st.warning("As notas foram encontradas, mas o cadastro de clientes está indisponível.")
+        if "erro" in consulta:
+            st.error(consulta["erro"])
+        else:
+            tabela = consulta["tabela"]
+            col_quantidade, col_franqueados, col_total = st.columns(3)
+            col_quantidade.metric("Boletos pagos", len(tabela))
+            col_franqueados.metric("BOX distintos", tabela["BOX"].dropna().nunique())
+            col_total.metric("Valor total pago", formatar_moeda(tabela["Valor pago (R$)"].sum()))
+
+            if tabela.empty:
+                st.info("Nenhum boleto do Extrator foi identificado como pago nesse mês e empresa.")
+            else:
+                situacoes = tabela["Situação da nota"]
+                if situacoes.eq(NOTA_NAO_VERIFICADA).any():
+                    mensagem = "Não foi possível verificar algumas notas fiscais no Asaas. Clique em Consultar para tentar novamente."
+                    if consulta["codigos"] & {401, 403}:
+                        mensagem = "O Asaas recusou o acesso às notas fiscais. Confira a permissão de leitura na integração desta empresa e tente novamente."
+                    st.error(mensagem)
+                if situacoes.isin([NOTA_SEM_LINK, NOTA_COM_ERRO]).any():
+                    st.warning("Algumas notas tiveram erro de emissão ou estão com o PDF indisponível. Confira a situação na linha do boleto.")
+                if consulta["falha_clientes"]:
+                    st.warning("Não foi possível carregar o cadastro de clientes. O Excel pode ficar sem nome ou CPF/CNPJ. Clique em Consultar para tentar novamente.")
+
+                exibicao = tabela.drop(columns=["CPF/CNPJ"]).copy()
+                exibicao["Situação da nota"] = situacoes.mask(
+                    situacoes.isin([NOTA_EMITIDA, NOTA_NAO_EMITIDA]), ""
+                )
                 st.dataframe(
-                    pd.DataFrame(
-                        linhas, columns=["Número da nota", "Cliente", "Emissão", "Valor (R$)", "PDF"],
-                    ),
-                    hide_index=True, use_container_width=True,
+                    exibicao, use_container_width=True, hide_index=True,
                     column_config={
-                        "Valor (R$)": st.column_config.NumberColumn(format="R$ %.2f"),
-                        "PDF": st.column_config.LinkColumn("PDF", display_text="Abrir PDF"),
+                        "Valor pago (R$)": st.column_config.NumberColumn(format="R$ %.2f"),
+                        "Nota fiscal": st.column_config.LinkColumn(display_text="Abrir nota"),
+                        "Boleto": st.column_config.LinkColumn(display_text="Abrir boleto"),
                     },
                 )
-            else:
-                st.info("Nenhuma nota fiscal autorizada no período para a empresa selecionada.")
 
-# Consulta de NFS-e estritamente somente leitura, para conciliação fiscal.
-# Nenhum evento é reenviado; nenhuma nota é criada/cancelada aqui.
-if (st.session_state.pagina_lider == "Histórico"
-        and EMPRESA_SELECIONADA == "Lider Franquia"):
-    with st.expander("Conferir NFS-e de uma cobrança (somente consulta)", expanded=False):
-        st.caption(
-            "Informe o identificador pay_ do Asaas. A consulta não emite, "
-            "cancela nem reenvia nota fiscal; pendências precisam de conciliação."
-        )
-        pagamento_conciliacao = st.text_input(
-            "ID da cobrança",
-            placeholder="pay_...",
-            key="pagamento_conciliacao_nfse",
-        ).strip()
-        if st.button("Consultar cobrança e notas", key="verificar_nfse_sem_emissao"):
-            try:
-                with st.spinner("Consultando pagamento e NFS-e no Asaas..."):
-                    resultado_nfse = consultar_nfse_por_pagamento(
-                        ASAAS_BASE_URL, cabecalhos_asaas(),
-                        pagamento_conciliacao, get=requests.get,
-                    )
-                st.session_state["resultado_conciliacao_nfse"] = resultado_nfse
-                st.session_state["consulta_conciliacao_nfse"] = (
-                    EMPRESA_SELECIONADA, pagamento_conciliacao,
+                opcoes_excel = {
+                    "Todos os boletos pagos": ("todos", None),
+                    "Com nota emitida": ("com_nota", [NOTA_EMITIDA, NOTA_SEM_LINK]),
+                    "Sem nota emitida": ("sem_nota", [NOTA_NAO_EMITIDA]),
+                }
+                filtro = st.selectbox("Boletos para exportar", list(opcoes_excel), key="historico_filtro_excel")
+                sufixo, filtro_situacoes = opcoes_excel[filtro]
+                exportacao = tabela if filtro_situacoes is None else tabela.loc[situacoes.isin(filtro_situacoes)]
+                st.download_button(
+                    "📥 Baixar histórico em Excel", data=exportar_historico_financeiro(exportacao),
+                    file_name=f"boletos_{EMPRESA_SELECIONADA.lower().replace(' ', '_')}_{ano_historico}_{mes_historico:02d}_{sufixo}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="download_historico_mensal",
                 )
-            except Exception as erro_nfse:
-                st.session_state.pop("resultado_conciliacao_nfse", None)
-                st.session_state.pop("consulta_conciliacao_nfse", None)
-                st.error(f"Não foi possível conciliar a nota fiscal: {erro_nfse}")
-        if st.session_state.get("consulta_conciliacao_nfse") == (
-            EMPRESA_SELECIONADA, pagamento_conciliacao,
-        ):
-            resultado_nfse = st.session_state["resultado_conciliacao_nfse"]
-            st.write(f'Situação da cobrança: **{resultado_nfse["payment_status"]}**')
-            if not resultado_nfse["fiscal_solicitada_pelo_extrator"]:
-                st.info(
-                    "A cobrança não possui a marca de emissão automática de NFS-e "
-                    "do Extrator. Confira as regras de faturamento aplicáveis."
-                )
-            notas_nfse = resultado_nfse["notas"]
-            if notas_nfse:
-                st.dataframe(pd.DataFrame(notas_nfse), hide_index=True,
-                             use_container_width=True)
-                if any(n["status"] not in ("AUTHORIZED", "SYNCHRONIZED")
-                       for n in notas_nfse):
-                    st.warning(
-                        "Existe nota pendente, em erro ou em situação que exige "
-                        "verificação no Asaas antes de tomar qualquer ação."
-                    )
-            elif resultado_nfse["fiscal_solicitada_pelo_extrator"]:
-                st.warning(
-                    "A API não localizou uma NFS-e vinculada a esta cobrança. "
-                    "Não repita a emissão sem verificar registros anteriores "
-                    "e conciliar com o Asaas."
-                )
+
+        st.markdown("**Conferir BOX que deveriam receber boleto**")
+        with st.form("historico_conferir_boxes"):
+            esperados_texto = st.text_area(
+                "Informe os números dos BOX previstos (separados por vírgula, espaço ou linha)",
+                placeholder="Ex.: 07, 38, 71, 81", key="historico_boxes_esperados",
+            )
+            conferir = st.form_submit_button("Conferir BOX")
+        if conferir:
+            tokens = re.split(r"[,;\s]+", esperados_texto.strip())
+            if not esperados_texto.strip():
+                st.info("Informe os números dos BOX previstos.")
+            elif any(not re.fullmatch(r"(?:BOX[-_ ]*)?0*\d+", token, re.I) for token in tokens):
+                st.warning("Confira os números dos BOX informados.")
             else:
-                st.info("Nenhuma nota fiscal vinculada a esta cobrança.")
+                previstos = {int(re.search(r"\d+", token).group()) for token in tokens}
+                try:
+                    with st.spinner("Consultando os boletos emitidos no mês..."):
+                        cobrancas = consultar_historico_asaas(*assinatura[1:])
+                        clientes = clientes_historico_asaas(cobrancas)
+                        encontrados = {
+                            int(box)
+                            for cliente in clientes.values()
+                            if (box := extrair_numero_box(cliente.get("name", ""))) is not None
+                        }
+                    pendentes = sorted(previstos - encontrados)
+                    st.write(f"Previstos: **{len(previstos)}** | Com boleto: **{len(previstos & encontrados)}** | Sem boleto identificado: **{len(pendentes)}**")
+                    if pendentes:
+                        st.warning("BOX sem boleto identificado neste mês: " + ", ".join(f"{x:02d}" for x in pendentes))
+                    else:
+                        st.success("Todos os BOX informados possuem ao menos um boleto identificado.")
+                    st.caption("A conferência considera os boletos emitidos pelo Extrator no mês, inclusive avulsos e cancelados.")
+                except (RuntimeError, requests.RequestException, ValueError):
+                    st.error("Não foi possível conferir os BOX no Asaas. Tente novamente.")
