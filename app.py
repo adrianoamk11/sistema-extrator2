@@ -3553,16 +3553,17 @@ if st.session_state.pagina_lider == "Histórico":
                             nomes = clientes_historico_asaas(ids)
                         except (RuntimeError, requests.RequestException):
                             falha_nomes = True
-                    linhas = [
-                        {
+                    linhas = []
+                    for nota in notas:
+                        link_pdf = str(nota.get("pdfUrl") or "").strip()
+                        linhas.append({
                             "Número da nota": str(nota.get("number") or ""),
                             "Cliente": nomes.get(str(nota.get("customer") or ""))
                             or "Cliente não identificado",
                             "Emissão": date.fromisoformat(nota["effectiveDate"]).strftime("%d/%m/%Y"),
                             "Valor (R$)": nota.get("value"),
-                        }
-                        for nota in notas
-                    ]
+                            "PDF": link_pdf if re.fullmatch(r"https://\S+", link_pdf) else None,
+                        })
                 st.session_state["resultado_nfse_mensal"] = (filtro_nfse, linhas, falha_nomes)
             except ErroHTTPAsaas as erro:
                 st.error(f"O Asaas recusou a consulta de notas fiscais (HTTP {erro.codigo}).")
@@ -3582,9 +3583,13 @@ if st.session_state.pagina_lider == "Histórico":
                 if len(resultado_mensal) > 2 and resultado_mensal[2]:
                     st.warning("As notas foram encontradas, mas o cadastro de clientes está indisponível.")
                 st.dataframe(
-                    pd.DataFrame(linhas), hide_index=True, use_container_width=True,
+                    pd.DataFrame(
+                        linhas, columns=["Número da nota", "Cliente", "Emissão", "Valor (R$)", "PDF"],
+                    ),
+                    hide_index=True, use_container_width=True,
                     column_config={
                         "Valor (R$)": st.column_config.NumberColumn(format="R$ %.2f"),
+                        "PDF": st.column_config.LinkColumn("PDF", display_text="Abrir PDF"),
                     },
                 )
             else:
