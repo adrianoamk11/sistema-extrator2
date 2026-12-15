@@ -3,7 +3,7 @@ import pandas as pd
 import fitz
 import time
 from st_keyup import st_keyup
-from conciliacao_fiscal import consultar_nfse_por_pagamento, consultar_nfse_por_mes
+from conciliacao_fiscal import ErroHTTPAsaas, consultar_nfse_por_pagamento, consultar_nfse_por_mes
 from operacao_financeira import (
     operacao_financeira_unica, marcar_resultado_inconclusivo,
     resposta_inconclusiva,
@@ -3546,7 +3546,13 @@ if st.session_state.pagina_lider == "Histórico":
                         int(ano_nfse), int(mes_nfse), get=requests.get,
                     )
                     ids = {str(nota["customer"]) for nota in notas if nota.get("customer")}
-                    nomes = clientes_historico_asaas(ids) if ids else {}
+                    nomes = {}
+                    falha_nomes = False
+                    if ids:
+                        try:
+                            nomes = clientes_historico_asaas(ids)
+                        except (RuntimeError, requests.RequestException):
+                            falha_nomes = True
                     linhas = [
                         {
                             "Número da nota": str(nota.get("number") or ""),
@@ -3557,17 +3563,24 @@ if st.session_state.pagina_lider == "Histórico":
                         }
                         for nota in notas
                     ]
-                st.session_state["resultado_nfse_mensal"] = (filtro_nfse, linhas)
-            except (RuntimeError, requests.RequestException):
-                st.error(
-                    "Não foi possível consultar as notas fiscais no Asaas. "
-                    "Confira a integração da empresa selecionada e tente novamente."
-                )
+                st.session_state["resultado_nfse_mensal"] = (filtro_nfse, linhas, falha_nomes)
+            except ErroHTTPAsaas as erro:
+                st.error(f"O Asaas recusou a consulta de notas fiscais (HTTP {erro.codigo}).")
+                if erro.codigo in (401, 403):
+                    st.caption("Confira a autorização de leitura de notas fiscais na integração da empresa.")
+            except requests.Timeout:
+                st.error("O Asaas demorou para responder à consulta de notas fiscais. Tente novamente.")
+            except requests.RequestException:
+                st.error("Falha de conexão com o Asaas durante a consulta de notas fiscais. Tente novamente.")
+            except RuntimeError as erro:
+                st.error(str(erro))
 
         resultado_mensal = st.session_state.get("resultado_nfse_mensal")
         if resultado_mensal and resultado_mensal[0] == filtro_nfse:
             linhas = resultado_mensal[1]
             if linhas:
+                if len(resultado_mensal) > 2 and resultado_mensal[2]:
+                    st.warning("As notas foram encontradas, mas o cadastro de clientes está indisponível.")
                 st.dataframe(
                     pd.DataFrame(linhas), hide_index=True, use_container_width=True,
                     column_config={
