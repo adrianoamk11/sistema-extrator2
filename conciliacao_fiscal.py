@@ -150,26 +150,35 @@ def classificar_nfse_vinculadas(notas):
     return NOTA_NAO_VERIFICADA, None
 
 
-def consultar_nfse_do_historico(base_url, headers, pagamentos, get):
+def consultar_nfse_do_historico(base_url, headers, pagamentos, get, *, incluir_assinaturas=False):
     ids = list(dict.fromkeys(str(pagamento.get("id") or "") for pagamento in pagamentos))
-    if not ids:
-        return {}, set()
 
     def consultar(payment_id):
         try:
             notas = list(listar_nfse_vinculadas(base_url, headers, payment_id, get))
-            return classificar_nfse_vinculadas(notas), None
+            assinatura = frozenset(
+                (str(nota.get("id") or ""), str(nota.get("status") or ""),
+                 str(nota.get("number") or ""), str(nota.get("effectiveDate") or ""),
+                 bool(nota.get("pdfUrl"))) for nota in notas
+            )
+            return classificar_nfse_vinculadas(notas), None, assinatura
         except ErroHTTPAsaas as erro:
-            return (NOTA_NAO_VERIFICADA, None), erro.codigo
+            return (NOTA_NAO_VERIFICADA, None), erro.codigo, None
         except (RuntimeError, RequestException, ValueError):
-            return (NOTA_NAO_VERIFICADA, None), None
+            return (NOTA_NAO_VERIFICADA, None), None, None
 
-    # Falhas de autorização na primeira chamada afetam a conta inteira.
-    primeiro = consultar(ids[0])
-    if primeiro[1] in {401, 403, 429}:
-        return dict.fromkeys(ids, primeiro[0]), {primeiro[1]}
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        consultas = [primeiro, *executor.map(consultar, ids[1:])]
-    resultados = {payment_id: resultado for payment_id, (resultado, _) in zip(ids, consultas)}
-    codigos = {codigo for _, codigo in consultas if codigo is not None}
+    consultas = []
+    if ids:
+        primeiro = consultar(ids[0])
+        # Uma falha de acesso ou de limite na primeira chamada afeta a conta toda.
+        if primeiro[1] in {401, 403, 429}:
+            consultas = [primeiro] * len(ids)
+        else:
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                consultas = [primeiro, *executor.map(consultar, ids[1:])]
+    resultados = {payment_id: resultado for payment_id, (resultado, _, _) in zip(ids, consultas)}
+    codigos = {codigo for _, codigo, _ in consultas if codigo is not None}
+    if incluir_assinaturas:
+        assinaturas = {payment_id: assinatura for payment_id, (_, _, assinatura) in zip(ids, consultas)}
+        return resultados, codigos, assinaturas
     return resultados, codigos
