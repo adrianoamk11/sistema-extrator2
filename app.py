@@ -334,7 +334,8 @@ with st.sidebar:
         else:
             st.session_state.pagina_lider = "Extratos"
 
-st.markdown('<div class="lider-section-title">Processamento de extratos</div>', unsafe_allow_html=True)
+if st.session_state.pagina_lider != "Histórico":
+    st.markdown('<div class="lider-section-title">Processamento de extratos</div>', unsafe_allow_html=True)
 
 # ============================================================
 # IDENTIDADE VISUAL POR EMPRESA
@@ -2517,7 +2518,8 @@ if (st.session_state.pagina_lider == "Boleto avulso"
         and st.session_state.mostrar_boleto_avulso):
     exibir_boleto_avulso()
 
-st.divider()
+if st.session_state.pagina_lider != "Histórico":
+    st.divider()
 
 # ============================================================
 # HISTÓRICO MENSAL DE BOLETOS — CONSULTA DIRETA AO ASAAS
@@ -2702,9 +2704,15 @@ def link_historico(url, rotulo):
 
 def tabela_historico_html(tabela):
     exibicao = rotular_notas_historico(tabela).drop(columns="CPF/CNPJ")
+    exibicao = exibicao.rename(columns={
+        "Nome ou razão social": "Cliente", "Valor do boleto (R$)": "Valor do boleto",
+        "Valor pago (R$)": "Valor pago",
+    })
     exibicao = exibicao.astype(object).where(exibicao.notna(), "—")
-    for coluna in ("Valor do boleto (R$)", "Valor pago (R$)"):
+    for coluna in ("Valor do boleto", "Valor pago"):
         exibicao[coluna] = exibicao[coluna].map(lambda valor: "—" if valor == "—" else formatar_moeda(valor))
+    larguras = (8, 4, 18, 15, 9, 9, 8, 8, 8, 8, 5)
+    colunas = ''.join(f'<col style="width:{largura}%">' for largura in larguras)
     cols = ''.join(f'<th scope="col">{escape(coluna)}</th>' for coluna in exibicao.columns)
     linhas = []
     for registro, pdf in zip(exibicao.to_dict("records"), tabela["Nota fiscal"]):
@@ -2717,14 +2725,15 @@ def tabela_historico_html(tabela):
         linhas.append('<tr>' + ''.join(f'<td>{valor}</td>' for valor in celulas.values()) + '</tr>')
     return f'''
         <style>
-        .lider-historico-tabela {{overflow:auto; max-height:28rem; border:1px solid rgba(128,128,128,.25); border-radius:.5rem;}}
-        .lider-historico-tabela table {{width:100%; border-collapse:separate; border-spacing:0; font-size:.875rem;}}
+        .lider-historico-tabela {{overflow:auto; max-height:25rem; border:1px solid rgba(128,128,128,.25); border-radius:.5rem;}}
+        .lider-historico-tabela table {{width:100%; min-width:56rem; table-layout:fixed; border-collapse:separate; border-spacing:0; font-size:.8125rem; line-height:1.3;}}
         .lider-historico-tabela th {{position:sticky; top:0; z-index:1; background:var(--secondary-background-color,#f0f2f6);}}
-        .lider-historico-tabela th, .lider-historico-tabela td {{padding:.45rem .65rem; white-space:nowrap; text-align:left; border-bottom:1px solid rgba(128,128,128,.23);}}
+        .lider-historico-tabela th, .lider-historico-tabela td {{padding:.35rem .3rem; text-align:left; overflow-wrap:anywhere; vertical-align:middle; border-bottom:1px solid rgba(128,128,128,.23);}}
+        .lider-historico-tabela :is(th, td):is(:nth-child(5), :nth-child(6)) {{text-align:right;}}
         .lider-historico-tabela .lider-nota-erro {{color:#cc2020;}}
         </style>
         <div class="lider-historico-tabela" tabindex="0" role="region" aria-label="Histórico mensal de boletos">
-            <table><thead><tr>{cols}</tr></thead><tbody>{''.join(linhas)}</tbody></table>
+            <table><colgroup>{colunas}</colgroup><thead><tr>{cols}</tr></thead><tbody>{''.join(linhas)}</tbody></table>
         </div>
     '''
 
@@ -3573,11 +3582,12 @@ if st.session_state.pagina_lider == "Histórico":
                     key="download_historico_mensal",
                 )
 
-        st.markdown("**Conferir BOX que deveriam receber boleto**")
+    with st.expander("Conferir boletos por BOX (opcional)", expanded=False):
+        st.caption("Compare os BOX que deveriam receber boleto com os boletos emitidos no mês selecionado.")
         with st.form("historico_conferir_boxes"):
             esperados_texto = st.text_area(
-                "Informe os números dos BOX previstos (separados por vírgula, espaço ou linha)",
-                placeholder="Ex.: 07, 38, 71, 81", key="historico_boxes_esperados",
+                "Números dos BOX que deveriam receber boleto",
+                placeholder="Ex.: 07, 38, 71, 81", key="historico_boxes_esperados", height=80,
             )
             conferir = st.form_submit_button("Conferir BOX")
         if conferir:
