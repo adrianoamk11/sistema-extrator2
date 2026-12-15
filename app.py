@@ -3527,15 +3527,16 @@ if st.session_state.pagina_lider == "Histórico":
 
         assinatura = (EMPRESA_SELECIONADA, int(ano_historico), int(mes_historico))
         consulta = st.session_state.get("consulta_historico_mensal", {})
-        if consultar or consulta.get("assinatura") != assinatura:
+        resultado_disponivel = "tabela" in consulta or "erro" in consulta
+        if consultar or consulta.get("assinatura") != assinatura or not resultado_disponivel:
             consulta = {"assinatura": assinatura}
-            st.session_state["consulta_historico_mensal"] = consulta
             try:
                 with st.spinner("Consultando boletos e notas fiscais no Asaas..."):
                     tabela, falha_clientes = carregar_historico_financeiro(*assinatura[1:])
                 consulta.update(tabela=tabela, falha_clientes=falha_clientes)
             except (RuntimeError, requests.RequestException, ValueError):
                 consulta["erro"] = "Não foi possível carregar os boletos no Asaas. Clique em Consultar para tentar novamente."
+            st.session_state["consulta_historico_mensal"] = consulta
 
         if "erro" in consulta:
             st.error(consulta["erro"])
