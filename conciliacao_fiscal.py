@@ -1,8 +1,19 @@
 """Consultas de NFS-e no Asaas em modo somente leitura."""
 from calendar import monthrange
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 import re
 
+from requests import RequestException
+
+
+NOTA_EMITIDA = "Emitida"
+NOTA_SEM_LINK = "Nota emitida, link indisponível"
+NOTA_NAO_EMITIDA = "Sem nota emitida"
+NOTA_NAO_VERIFICADA = "Não foi possível verificar a nota"
+NOTA_PENDENTE = "Nota pendente no Asaas"
+NOTA_COM_ERRO = "Erro na emissão da nota no Asaas"
+NOTA_CANCELADA = "Nota cancelada"
 
 class ErroHTTPAsaas(RuntimeError):
     def __init__(self, acao, codigo):
@@ -93,9 +104,7 @@ def consultar_nfse_por_pagamento(base_url, headers, payment_id, get):
     referencia = str(pagamento.get("externalReference") or "")
     deve_emitir_nfse = "|NFSE|" in referencia
     notas = []
-    for item in _listar_nfse(base, headers, {"payment": payment_id}, get):
-        if item.get("payment") != payment_id:
-            raise RuntimeError("Nota fiscal divergente da cobrança consultada.")
+    for item in listar_nfse_vinculadas(base, headers, payment_id, get):
         notas.append({
             "id": str(item.get("id") or ""),
             "status": str(item.get("status") or "Não informado"),
@@ -106,3 +115,61 @@ def consultar_nfse_por_pagamento(base_url, headers, payment_id, get):
         "fiscal_solicitada_pelo_extrator": deve_emitir_nfse,
         "notas": notas,
     }
+
+
+def listar_nfse_vinculadas(base_url, headers, payment_id, get):
+    if not re.fullmatch(r"pay_[A-Za-z0-9][A-Za-z0-9_]*", str(payment_id or "")):
+        raise ValueError("Informe um ID de cobrança válido, iniciado por pay_.")
+    headers = {**headers, "User-Agent": "Extrator-Lider"}
+    for nota in _listar_nfse(base_url, headers, {"payment": payment_id}, get):
+        if nota.get("payment") != payment_id:
+            raise RuntimeError("Nota fiscal divergente da cobrança consultada.")
+        yield nota
+
+
+def classificar_nfse_vinculadas(notas):
+    autorizadas = [
+        nota for nota in notas
+        if nota.get("status") in {"AUTHORIZED", "PROCESSING_CANCELLATION", "CANCELLATION_DENIED"}
+    ]
+    for nota in sorted(autorizadas, key=lambda item: str(item.get("effectiveDate") or ""), reverse=True):
+        pdf = str(nota.get("pdfUrl") or "").strip()
+        if re.fullmatch(r"https://[^\s/]+(?:/[^\s]*)?", pdf):
+            return NOTA_EMITIDA, pdf
+    if autorizadas:
+        return NOTA_SEM_LINK, None
+    if not notas:
+        return NOTA_NAO_EMITIDA, None
+    situacoes = {nota.get("status") for nota in notas}
+    if "ERROR" in situacoes:
+        return NOTA_COM_ERRO, None
+    if situacoes & {"SCHEDULED", "SYNCHRONIZED"}:
+        return NOTA_PENDENTE, None
+    if situacoes == {"CANCELED"}:
+        return NOTA_CANCELADA, None
+    return NOTA_NAO_VERIFICADA, None
+
+
+def consultar_nfse_do_historico(base_url, headers, pagamentos, get):
+    ids = list(dict.fromkeys(str(pagamento.get("id") or "") for pagamento in pagamentos))
+    if not ids:
+        return {}, set()
+
+    def consultar(payment_id):
+        try:
+            notas = list(listar_nfse_vinculadas(base_url, headers, payment_id, get))
+            return classificar_nfse_vinculadas(notas), None
+        except ErroHTTPAsaas as erro:
+            return (NOTA_NAO_VERIFICADA, None), erro.codigo
+        except (RuntimeError, RequestException, ValueError):
+            return (NOTA_NAO_VERIFICADA, None), None
+
+    # Falhas de autorização na primeira chamada afetam a conta inteira.
+    primeiro = consultar(ids[0])
+    if primeiro[1] in {401, 403, 429}:
+        return dict.fromkeys(ids, primeiro[0]), {primeiro[1]}
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        consultas = [primeiro, *executor.map(consultar, ids[1:])]
+    resultados = {payment_id: resultado for payment_id, (resultado, _) in zip(ids, consultas)}
+    codigos = {codigo for _, codigo in consultas if codigo is not None}
+    return resultados, codigos
