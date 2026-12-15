@@ -3,7 +3,7 @@ import pandas as pd
 import fitz
 import time
 from st_keyup import st_keyup
-from conciliacao_fiscal import consultar_nfse_por_pagamento
+from conciliacao_fiscal import consultar_nfse_por_pagamento, consultar_nfse_por_mes
 from operacao_financeira import (
     operacao_financeira_unica, marcar_resultado_inconclusivo,
     resposta_inconclusiva,
@@ -3397,6 +3397,10 @@ st.markdown("""
 """, unsafe_allow_html=True)
 st.markdown('<div id="historico"></div>', unsafe_allow_html=True)
 if st.session_state.pagina_lider == "Histórico":
+    meses_pt = [
+        "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
+        "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro",
+    ]
     with st.container(key="historico_discreto"):
         with st.expander("📚 Histórico mensal de boletos", expanded=True):
             st.caption(
@@ -3406,10 +3410,6 @@ if st.session_state.pagina_lider == "Histórico":
                 "Nenhum boleto é apagado."
             )
             col_mes, col_ano, col_consultar = st.columns([2, 1, 1])
-            meses_pt = [
-                "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
-                "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro",
-            ]
             mes_historico = col_mes.selectbox(
                 "Mês", range(1, 13), index=date.today().month - 1,
                 format_func=lambda numero: meses_pt[numero - 1], key="historico_mes",
@@ -3521,6 +3521,62 @@ if st.session_state.pagina_lider == "Histórico":
             else:
                 st.info("Selecione o mês e clique em Consultar para carregar o histórico.")
 
+    with st.expander("Consultar notas fiscais do mês", expanded=True):
+        st.caption("NFS-e autorizadas no Asaas da empresa selecionada, por data de emissão.")
+        col_mes, col_ano, col_consultar = st.columns([2, 1, 1])
+        mes_nfse = col_mes.selectbox(
+            "Mês", range(1, 13), index=date.today().month - 1,
+            format_func=lambda numero: meses_pt[numero - 1], key="mes_nfse",
+        )
+        ano_nfse = col_ano.number_input(
+            "Ano", min_value=2020, max_value=2100, value=date.today().year,
+            step=1, key="ano_nfse",
+        )
+        with col_consultar:
+            st.write("")
+            consultar_nfse = st.button("🔎 Consultar", key="consultar_nfse_mensal")
+
+        filtro_nfse = (EMPRESA_SELECIONADA, int(ano_nfse), int(mes_nfse))
+        if consultar_nfse:
+            st.session_state.pop("resultado_nfse_mensal", None)
+            try:
+                with st.spinner("Consultando notas fiscais no Asaas..."):
+                    notas = consultar_nfse_por_mes(
+                        ASAAS_BASE_URL, cabecalhos_asaas(),
+                        int(ano_nfse), int(mes_nfse), get=requests.get,
+                    )
+                    ids = {str(nota["customer"]) for nota in notas if nota.get("customer")}
+                    nomes = clientes_historico_asaas(ids) if ids else {}
+                    linhas = [
+                        {
+                            "Número da nota": str(nota.get("number") or ""),
+                            "Cliente": nomes.get(str(nota.get("customer") or ""))
+                            or "Cliente não identificado",
+                            "Emissão": date.fromisoformat(nota["effectiveDate"]).strftime("%d/%m/%Y"),
+                            "Valor (R$)": nota.get("value"),
+                        }
+                        for nota in notas
+                    ]
+                st.session_state["resultado_nfse_mensal"] = (filtro_nfse, linhas)
+            except (RuntimeError, requests.RequestException):
+                st.error(
+                    "Não foi possível consultar as notas fiscais no Asaas. "
+                    "Confira a integração da empresa selecionada e tente novamente."
+                )
+
+        resultado_mensal = st.session_state.get("resultado_nfse_mensal")
+        if resultado_mensal and resultado_mensal[0] == filtro_nfse:
+            linhas = resultado_mensal[1]
+            if linhas:
+                st.dataframe(
+                    pd.DataFrame(linhas), hide_index=True, use_container_width=True,
+                    column_config={
+                        "Valor (R$)": st.column_config.NumberColumn(format="R$ %.2f"),
+                    },
+                )
+            else:
+                st.info("Nenhuma nota fiscal autorizada no período para a empresa selecionada.")
+
 # Consulta de NFS-e estritamente somente leitura, para conciliação fiscal.
 # Nenhum evento é reenviado; nenhuma nota é criada/cancelada aqui.
 if (st.session_state.pagina_lider == "Histórico"
@@ -3577,4 +3633,4 @@ if (st.session_state.pagina_lider == "Histórico"
                     "e conciliar com o Asaas."
                 )
             else:
-                st.caption("Nenhuma nota fiscal vinculada a esta cobrança.")
+                st.info("Nenhuma nota fiscal vinculada a esta cobrança.")
