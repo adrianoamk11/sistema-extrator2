@@ -58,8 +58,8 @@ def procurar_clientes_por_cidade(base_url, headers, cidade, get=requests.get):
     raise RuntimeError("Consulta muito extensa: limite de páginas atingido.")
 
 
-def listar_clientes_para_autocomplete(base_url, headers, get=requests.get):
-    """Carrega somente nomes, cidades e IDs; nenhuma cobrança é criada."""
+def listar_clientes_para_autocomplete(base_url, headers, get=requests.get, *, incluir_documento=False):
+    """Carrega o cadastro usado na busca e, opcionalmente, no relatório financeiro."""
     clientes = []
     offset = 0
     for _ in range(1000):
@@ -75,11 +75,14 @@ def listar_clientes_para_autocomplete(base_url, headers, get=requests.get):
             raise RuntimeError("Resposta inválida da lista de clientes do Asaas.")
         for item in dados["data"]:
             if isinstance(item, dict) and item.get("id"):
-                clientes.append({
+                cliente = {
                     "id": str(item["id"]),
                     "name": str(item.get("name") or ""),
                     "cityName": str(item.get("cityName") or ""),
-                })
+                }
+                if incluir_documento:
+                    cliente["cpfCnpj"] = str(item.get("cpfCnpj") or "")
+                clientes.append(cliente)
         if not dados.get("hasMore"):
             return clientes
         if not dados["data"]:
