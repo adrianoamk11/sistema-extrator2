@@ -3621,7 +3621,8 @@ if st.session_state.pagina_lider == "Histórico":
                 )
             else:
                 st.caption("Dupla conferência concluída. Boletos, pagamentos e notas retornados pelo Asaas coincidiram.")
-            pagos_no_mes = tabela.loc[tabela["Pago no mês"].eq(True)]
+            pago_no_mes = tabela["Pago no mês"].eq(True) & tabela["Valor pago (R$)"].notna()
+            pagos_no_mes = tabela.loc[pago_no_mes]
             col_quantidade, col_pagos, col_franqueados, col_total = st.columns(4)
             col_quantidade.metric("Boletos encontrados", len(tabela))
             col_pagos.metric("Pagos no mês", len(pagos_no_mes))
@@ -3639,12 +3640,20 @@ if st.session_state.pagina_lider == "Histórico":
 
                 opcoes_excel = {
                     "Todos os boletos": ("todos", None),
-                    "Com nota emitida": ("com_nota", [NOTA_EMITIDA, NOTA_SEM_LINK]),
-                    "Sem nota emitida": ("sem_nota", [NOTA_NAO_EMITIDA]),
+                    "Boletos pagos com nota": (
+                        "pagos_com_nota", pago_no_mes & situacoes.isin([NOTA_EMITIDA, NOTA_SEM_LINK]),
+                    ),
+                    "Boletos pagos sem nota": (
+                        "pagos_sem_nota", pago_no_mes & situacoes.eq(NOTA_NAO_EMITIDA),
+                    ),
+                    "Boletos pendentes e vencidos": (
+                        "pendentes_e_vencidos",
+                        tabela["Situação"].isin((STATUS_ASAAS_PT["PENDING"], STATUS_ASAAS_PT["OVERDUE"])),
+                    ),
                 }
                 filtro = st.selectbox("Boletos para exportar", list(opcoes_excel), key="historico_filtro_excel")
-                sufixo, filtro_situacoes = opcoes_excel[filtro]
-                exportacao = tabela if filtro_situacoes is None else tabela.loc[situacoes.isin(filtro_situacoes)]
+                sufixo, filtro_exportacao = opcoes_excel[filtro]
+                exportacao = tabela if filtro_exportacao is None else tabela.loc[filtro_exportacao]
                 st.download_button(
                     "📥 Baixar histórico em Excel", data=exportar_historico_financeiro(exportacao),
                     file_name=f"boletos_{EMPRESA_SELECIONADA.lower().replace(' ', '_')}_{ano_historico}_{mes_historico:02d}_{sufixo}.xlsx",
