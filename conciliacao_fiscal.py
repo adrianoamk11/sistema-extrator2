@@ -1,15 +1,20 @@
 """Consultas de NFS-e no Asaas em modo somente leitura."""
 from calendar import monthrange
-from datetime import date
+from datetime import date, datetime
 import re
+
+
+class ErroHTTPAsaas(RuntimeError):
+    def __init__(self, acao, codigo):
+        self.codigo = codigo
+        super().__init__(
+            f"Asaas recusou {acao} (HTTP {codigo}). Confira o pagamento e a conta emissora."
+        )
 
 
 def _dados_resposta(resposta, acao):
     if not resposta.ok:
-        raise RuntimeError(
-            f"Asaas recusou {acao} (HTTP {resposta.status_code}). "
-            "Confira o pagamento e a conta emissora."
-        )
+        raise ErroHTTPAsaas(acao, resposta.status_code)
     try:
         dados = resposta.json()
     except ValueError as exc:
@@ -47,13 +52,23 @@ def consultar_nfse_por_mes(base_url, headers, ano, mes, get):
     """Lista NFS-e autorizadas cuja data de emissão está no mês escolhido."""
     inicio = date(ano, mes, 1).isoformat()
     fim = date(ano, mes, monthrange(ano, mes)[1]).isoformat()
-    filtros = {"effectiveDate[Ge]": inicio, "effectiveDate[Le]": fim, "status": "AUTHORIZED"}
+    periodo = {"effectiveDate[Ge]": inicio, "effectiveDate[Le]": fim}
+    headers = {**headers, "User-Agent": "Extrator-Lider"}
+    try:
+        notas_asaas = list(_listar_nfse(base_url, headers, {**periodo, "status": "AUTHORIZED"}, get))
+    except ErroHTTPAsaas as erro:
+        if erro.codigo not in (400, 422):
+            raise
+        # Se o Asaas rejeitar a combinação de filtros, mantenha o período
+        # e verifique a autorização nas notas retornadas.
+        notas_asaas = _listar_nfse(base_url, headers, periodo, get)
+
     notas = []
-    for nota in _listar_nfse(base_url, headers, filtros, get):
+    for nota in notas_asaas:
         if nota.get("status") != "AUTHORIZED":
             continue
         try:
-            emissao = date.fromisoformat(str(nota.get("effectiveDate") or "")).isoformat()
+            emissao = datetime.fromisoformat(str(nota.get("effectiveDate") or "")).date().isoformat()
         except ValueError as exc:
             raise RuntimeError("O Asaas retornou uma nota com data de emissão inválida.") from exc
         if inicio <= emissao <= fim:
