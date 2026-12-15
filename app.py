@@ -4,7 +4,7 @@ import fitz
 import time
 from st_keyup import st_keyup
 from conciliacao_fiscal import (
-    NOTA_CANCELADA, NOTA_EMITIDA, NOTA_NAO_EMITIDA, NOTA_PENDENTE,
+    NOTA_CANCELADA, NOTA_EMITIDA, NOTA_NAO_EMITIDA, NOTA_NAO_VERIFICADA, NOTA_PENDENTE,
     NOTA_SEM_LINK, consultar_nfse_do_historico,
 )
 from operacao_financeira import (
@@ -2643,20 +2643,77 @@ def clientes_historico_asaas(cobrancas):
     }
 
 
-def carregar_historico_financeiro(ano, mes):
+def consultar_passagem_historico(ano, mes):
     emitidas = consultar_historico_asaas(ano, mes)
     pagas_no_mes = consultar_historico_asaas(ano, mes, somente_pagos=True)
-    ids_pagos_no_mes = {cobranca.get("id") for cobranca in pagas_no_mes}
-    cobrancas = list({cobranca.get("id"): cobranca for cobranca in emitidas + pagas_no_mes}.values())
+    ids_pagos = {str(cobranca["id"]) for cobranca in pagas_no_mes if cobranca.get("id")}
+    cobrancas = {str(cobranca["id"]): cobranca for cobranca in emitidas + pagas_no_mes if cobranca.get("id")}
+    if any(not cobranca.get("id") for cobranca in emitidas + pagas_no_mes):
+        raise RuntimeError("O Asaas retornou uma cobrança sem identificação.")
+    notas, _, assinaturas = consultar_nfse_do_historico(
+        ASAAS_BASE_URL, cabecalhos_asaas(), cobrancas.values(), requests.get, incluir_assinaturas=True,
+    )
+    return cobrancas, ids_pagos, notas, assinaturas
+
+
+def conferir_historico_asaas(ano, mes):
+    passagens = []
+    for _ in range(2):
+        try:
+            passagens.append(consultar_passagem_historico(ano, mes))
+        except (RuntimeError, requests.RequestException, ValueError):
+            passagens.append(None)
+    primeira, segunda = passagens
+    if primeira is None and segunda is None:
+        raise RuntimeError("As duas consultas de boletos falharam.")
+
+    vazia = ({}, set(), {}, {})
+    anteriores, pagos_antes, notas_antes, assinaturas_antes = primeira or vazia
+    recentes, pagos_depois, notas_depois, assinaturas_depois = segunda or vazia
+    cobrancas = {**anteriores, **recentes}
+    ids_pagos = (pagos_antes - recentes.keys()) | pagos_depois
+    campos = ("status", "value", "paymentDate", "dueDate", "dateCreated", "customer", "description")
+
+    def assinatura_cobranca(cobranca):
+        return tuple(cobranca.get(campo) for campo in campos)
+
+    divergencias = set()
+    if primeira is not None and segunda is not None:
+        divergencias.update(anteriores.keys() ^ recentes.keys())
+        divergencias.update(pagos_antes ^ pagos_depois)
+        divergencias.update(
+            chave for chave in anteriores.keys() & recentes.keys()
+            if assinatura_cobranca(anteriores[chave]) != assinatura_cobranca(recentes[chave])
+        )
+    notas = {}
+    incompletas = 0
+    for chave in cobrancas:
+        antes = assinaturas_antes.get(chave)
+        depois = assinaturas_depois.get(chave)
+        if antes is None or depois is None:
+            incompletas += 1
+        elif antes != depois:
+            divergencias.add(chave)
+        if depois:
+            notas[chave] = notas_depois[chave]
+        elif antes:
+            notas[chave] = notas_antes[chave]
+        elif antes == depois == frozenset():
+            notas[chave] = (NOTA_NAO_EMITIDA, None)
+        else:
+            notas[chave] = (NOTA_NAO_VERIFICADA, None)
+
+    return cobrancas.values(), ids_pagos, notas, (primeira is None or segunda is None, len(divergencias), incompletas)
+
+
+def carregar_historico_financeiro(ano, mes):
+    cobrancas, ids_pagos_no_mes, notas, conferencia = conferir_historico_asaas(ano, mes)
     clientes = {}
     falha_clientes = False
     try:
         clientes = clientes_historico_asaas(cobrancas)
     except (RuntimeError, requests.RequestException, ValueError):
         falha_clientes = True
-    notas, _ = consultar_nfse_do_historico(
-        ASAAS_BASE_URL, cabecalhos_asaas(), cobrancas, requests.get,
-    )
     linhas = []
     for cobranca in cobrancas:
         cliente = clientes.get(str(cobranca.get("customer") or ""), {})
@@ -2678,7 +2735,7 @@ def carregar_historico_financeiro(ano, mes):
             "Nota fiscal": pdf,
             "Situação da nota": situacao,
             "Boleto": str(cobranca.get("bankSlipUrl") or cobranca.get("invoiceUrl") or ""),
-            "Pago no mês": cobranca.get("id") in ids_pagos_no_mes,
+            "Pago no mês": str(cobranca.get("id")) in ids_pagos_no_mes,
         })
     tabela = pd.DataFrame(linhas, columns=[
         "Emissão", "BOX", "Nome ou razão social", "CPF/CNPJ", "Descrição",
@@ -2687,7 +2744,7 @@ def carregar_historico_financeiro(ano, mes):
     ])
     tabela["BOX"] = pd.to_numeric(tabela["BOX"], errors="coerce").astype("Int64")
     tabela = tabela.sort_values(["BOX", "Pagamento"], na_position="last", kind="stable").reset_index(drop=True)
-    return tabela, falha_clientes
+    return tabela, falha_clientes, conferencia
 
 
 def rotular_notas_historico(tabela):
@@ -3537,22 +3594,33 @@ if st.session_state.pagina_lider == "Histórico":
             consultar = st.button("🔎 Consultar", key="consultar_historico")
 
         assinatura = (EMPRESA_SELECIONADA, int(ano_historico), int(mes_historico))
-        consulta = st.session_state.get("consulta_historico_mensal", {})
+        consulta = st.session_state.get("consulta_historico_conferido", {})
         resultado_disponivel = "tabela" in consulta or "erro" in consulta
         if consultar or consulta.get("assinatura") != assinatura or not resultado_disponivel:
             consulta = {"assinatura": assinatura}
             try:
-                with st.spinner("Consultando boletos e notas fiscais no Asaas..."):
-                    tabela, falha_clientes = carregar_historico_financeiro(*assinatura[1:])
-                consulta.update(tabela=tabela, falha_clientes=falha_clientes)
+                with st.spinner("Consultando e conferindo boletos, pagamentos e notas fiscais no Asaas..."):
+                    tabela, falha_clientes, conferencia = carregar_historico_financeiro(*assinatura[1:])
+                consulta.update(tabela=tabela, falha_clientes=falha_clientes, conferencia=conferencia)
             except (RuntimeError, requests.RequestException, ValueError):
                 consulta["erro"] = "Não foi possível carregar os boletos no Asaas. Clique em Consultar para tentar novamente."
-            st.session_state["consulta_historico_mensal"] = consulta
+            st.session_state["consulta_historico_conferido"] = consulta
 
         if "erro" in consulta:
             st.error(consulta["erro"])
         else:
             tabela = consulta["tabela"]
+            parcial, divergencias, notas_incompletas = consulta["conferencia"]
+            if parcial:
+                st.warning("Uma das duas consultas ao Asaas falhou. O histórico mostra os dados da consulta disponível. Clique em Consultar para conferir novamente.")
+            elif divergencias or notas_incompletas:
+                st.warning(
+                    f"A dupla conferência encontrou {divergencias} boleto(s) com diferença e "
+                    f"{notas_incompletas} boleto(s) sem confirmação fiscal nas duas buscas. "
+                    "Clique em Consultar para conferir novamente."
+                )
+            else:
+                st.caption("Dupla conferência concluída. Boletos, pagamentos e notas retornados pelo Asaas coincidiram.")
             pagos_no_mes = tabela.loc[tabela["Pago no mês"].eq(True)]
             col_quantidade, col_pagos, col_franqueados, col_total = st.columns(4)
             col_quantidade.metric("Boletos encontrados", len(tabela))
